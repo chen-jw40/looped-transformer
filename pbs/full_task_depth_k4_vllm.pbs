@@ -1,0 +1,26 @@
+#!/bin/bash
+#PBS -N ouro_full_depth_k4
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=48:00:00
+#PBS -j oe
+#PBS -o logs/full_task_depth_k4_vllm.log
+set -euo pipefail
+
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+module purge
+bash scripts/train_and_eval_vllm.sh projected \
+    --output-dir runs/20261002_full_task_depth_k4_vllm \
+    --tasks FOMC ScienceQA NumGLUE-cm NumGLUE-ds C-STANCE MeetingBank Py150 20Minuten \
+    --train-limit 5000 \
+    --eval-split eval \
+    --loops 4 --eval-loops 4 \
+    --route-depths 0 0 1 1 2 2 3 3 \
+    --projection-scope all-linear \
+    --max-length 4096 \
+    --epochs 1 \
+    --seed 42 \
+    --wandb-mode online \
+    --wandb-project ouro-full-finetune \
+    --wandb-run-name full-task-depth-k4-20261002

@@ -1,0 +1,36 @@
+#!/bin/bash
+#PBS -N ouro_trace8_14b_single_lora
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=48:00:00
+#PBS -j oe
+#PBS -o logs/trace_all_tasks_full_single_lora_vllm.log
+set -euo pipefail
+
+cd "${PBS_O_WORKDIR:?Submit this job with qsub from the repository root}"
+module purge
+
+# Ouro-1.4B full-data continual-learning experiment.
+# Exactly one shared LoRA adapter is created before the first task and is
+# continuously trained through all tasks; no adapter is added or reset.
+# Training first writes every LoRA checkpoint. Isolated vLLM workers then
+# evaluate the checkpoints on the complete held-out test split.
+bash scripts/gpu_python.sh scripts/run_shared_lora.py \
+    --model models/Ouro-1.4B \
+    --data-root data/TRACE/TRACE-Benchmark/LLM-CL-Benchmark_5000 \
+    --output-dir runs/trace_all_tasks_full_single_lora_vllm \
+    --tasks FOMC ScienceQA NumGLUE-cm NumGLUE-ds C-STANCE MeetingBank Py150 20Minuten \
+    --eval-tasks FOMC ScienceQA NumGLUE-cm NumGLUE-ds C-STANCE MeetingBank Py150 20Minuten \
+    --eval-split test \
+    --train-limit 5000 \
+    --eval-seen-only \
+    --max-length 4096 \
+    --truncate-long-prompts \
+    --epochs 1 \
+    --wandb-mode online \
+    --wandb-project ouro-training \
+    --wandb-run-name trace8-full-single-lora-vllm
+
+python3 scripts/run_vllm_evaluations.py \
+    --run-dir runs/trace_all_tasks_full_single_lora_vllm

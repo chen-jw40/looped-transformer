@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -N ouro_validate
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=00:30:00
+#PBS -j oe
+#PBS -o logs/validate_ouro_2.log
+set -euo pipefail
+
+cd "${PBS_O_WORKDIR:?Submit this job with qsub from the repository root}"
+module purge
+bash scripts/gpu_python.sh scripts/validate_ouro.py
+bash scripts/gpu_python.sh scripts/smoke_lora.py

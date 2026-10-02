@@ -1,0 +1,18 @@
+#!/bin/bash
+#PBS -N taskdepth_tol1e3
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=48:00:00
+#PBS -j oe
+#PBS -o logs/task_depth_strict_full_tolerance_1e3.log
+set -euo pipefail
+cd "${PBS_O_WORKDIR:?}"
+module purge
+bash scripts/train_and_eval_vllm.sh grouped \
+ --projection task-depth --rank 32 --alpha 64 --weight-decay 0 \
+ --projection-tolerance 1e-3 \
+ --depth-schedule 4 4 4 4 4 4 4 4 \
+ --route-depths 0 0 1 1 2 2 3 3 \
+ --output-dir runs/20261001_task_depth_strict_full_tolerance_1e3/rank32 \
+ --wandb-mode disabled

@@ -1,0 +1,26 @@
+#!/bin/bash
+#PBS -N ouro_trace8_resume
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=16:00:00
+#PBS -j oe
+#PBS -o logs/trace_all_tasks_forgetting_pilot_resume.log
+set -euo pipefail
+
+cd "${PBS_O_WORKDIR:?Submit this job with qsub from the repository root}"
+module purge
+bash scripts/train_and_eval_vllm.sh lora \
+    --data-root data/TRACE/TRACE-Benchmark/LLM-CL-Benchmark_5000 \
+    --output-dir runs/trace_all_tasks_forgetting_pilot \
+    --tasks FOMC ScienceQA NumGLUE-cm NumGLUE-ds C-STANCE MeetingBank Py150 20Minuten \
+    --eval-tasks FOMC ScienceQA NumGLUE-cm NumGLUE-ds C-STANCE MeetingBank Py150 20Minuten \
+    --train-limit 200 \
+    --eval-limit 100 \
+    --eval-seen-only \
+    --max-length 4096 \
+    --truncate-long-prompts \
+    --epochs 1 \
+    --resume-stage 5 \
+    --resume-checkpoint runs/trace_all_tasks_forgetting_pilot/checkpoints/05_after_C-STANCE \
+    --resume-summary runs/trace_all_tasks_forgetting_pilot/summary.json
