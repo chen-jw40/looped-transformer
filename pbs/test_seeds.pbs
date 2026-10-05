@@ -1,0 +1,14 @@
+#!/bin/bash
+#PBS -N ouro_test_seed
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=02:00:00
+#PBS -j oe
+set -euo pipefail
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+
+# Historical source paths, complete test split and scoring live in parameters.py.
+# One job per seed (42 through 46); the last completed job aggregates all five.
+python3 scripts/experiment.py test-seeds \
+    --seed "${TEST_SEED:?Set TEST_SEED with qsub -v}"

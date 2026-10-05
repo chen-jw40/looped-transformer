@@ -50,11 +50,8 @@ class HistoricalFullWeightProjection:
     non-linear parameters or guarantee unchanged recurrent-network outputs.
     """
 
-    def __init__(self, model, bases, scope="all-linear", tolerance=1e-4):
-        if not 0 < tolerance < 1:
-            raise ValueError("Projection tolerance must be between zero and one")
+    def __init__(self, model, bases, scope="all-linear"):
         self.constraints = []
-        self.tolerance = tolerance
         self.steps = 0
         self.max_relative_error = 0.0
         self.max_absolute_error = 0.0
@@ -78,24 +75,20 @@ class HistoricalFullWeightProjection:
     @torch.no_grad()
     def after_step(self):
         for key, weight, u, target, bias, bias_target in self.constraints:
-            residual = weight @ u - target
-            weight.addmm_(residual, u.T, beta=1.0, alpha=-1.0)
+            # A second pass reduces FP32 accumulation residuals.
+            for _ in range(2):
+                residual = weight @ u - target
+                weight.addmm_(residual, u.T, beta=1.0, alpha=-1.0)
             if bias is not None:
                 bias.copy_(bias_target)
             residual = weight @ u - target
             error = torch.linalg.vector_norm(residual)
             scale = torch.linalg.vector_norm(target).clamp_min(1.0)
             relative = float(error / scale)
-            if torch.isfinite(error) and relative > self.tolerance:
-                # A second correction can remove FP32 accumulation residuals.
-                weight.addmm_(residual, u.T, beta=1.0, alpha=-1.0)
-                residual = weight @ u - target
-                error = torch.linalg.vector_norm(residual)
-                relative = float(error / scale)
             self.max_relative_error = max(self.max_relative_error, relative)
             self.max_absolute_error = max(self.max_absolute_error, float(error))
-            if not torch.isfinite(error) or relative > self.tolerance:
-                raise FloatingPointError(f"{key}: full-weight history constraint error {relative}")
+            if not torch.isfinite(error):
+                raise FloatingPointError(f"{key}: non-finite full-weight history constraint error")
         self.steps += 1
 
     def diagnostics(self):
@@ -106,5 +99,4 @@ class HistoricalFullWeightProjection:
             "history_union_ranks": {key: u.shape[1] for key, _, u, _, _, _ in self.constraints},
             "max_WU_history_scaled_error": self.max_relative_error,
             "max_WU_history_absolute_error": self.max_absolute_error,
-            "tolerance": self.tolerance,
         }

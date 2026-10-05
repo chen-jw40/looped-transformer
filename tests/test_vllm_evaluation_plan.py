@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.run_vllm_evaluations import checkpoint_plan, tasks_by_depth
-from scripts.vllm_budget import choose_batch_size
+from ouro_pipeline.evaluation import checkpoint_plan, tasks_by_depth
+from ouro_pipeline.vllm_budget import choose_batch_size
 
 
 class VllmEvaluationPlanTests(unittest.TestCase):

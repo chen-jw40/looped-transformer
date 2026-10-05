@@ -1,13 +1,7 @@
-.venv-ouro/
-.venv-ouro-gpu/
-.hf_modules/
-.hf_modules_vllm/
-.vllm-metrics/
-.pytest_cache/
+# Ignore dot-prefixed directories at every level.
+.*/
 .env
 .env.*
-.agents/
-.codex/
 containers/*.sif
 data/
 models/

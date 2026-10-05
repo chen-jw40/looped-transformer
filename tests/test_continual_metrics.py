@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.run_shared_lora import continual_aggregates, continual_metrics
+from ouro_pipeline.training import continual_aggregates, continual_metrics
 
 
 class ContinualMetricsTests(unittest.TestCase):

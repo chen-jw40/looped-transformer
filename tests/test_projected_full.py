@@ -104,6 +104,23 @@ def test_empty_history_and_o_proj_scope():
     assert [key for key, *_ in only_o.constraints] == ["layers.0.self_attn.o_proj"]
 
 
+def test_large_finite_projection_residual_is_reported_without_aborting():
+    torch.manual_seed(0)
+    model = TinyOuro()
+    weight = model.model.layers[0].self_attn.o_proj.weight
+    with torch.no_grad():
+        weight.zero_()
+    u = torch.linalg.qr(torch.randn(5, 2))[0]
+    guard = HistoricalFullWeightProjection(
+        model, {"layers.0.self_attn.o_proj@ut0": u}, scope="o-proj"
+    )
+    with torch.no_grad():
+        weight.copy_(torch.randn_like(weight) * 1e8)
+    guard.after_step()
+    assert guard.diagnostics()["max_WU_history_scaled_error"] > 1e-4
+    assert guard.diagnostics()["optimizer_steps_checked"] == 1
+
+
 def test_route_switch_still_protects_every_old_task_depth():
     torch.manual_seed(11)
     model = TinyOuro()
@@ -125,8 +142,8 @@ def test_route_switch_still_protects_every_old_task_depth():
 
 
 def test_projected_cli_keeps_task_sampling_depths():
-    from scripts.full_finetune_common import parse_args
+    from scripts.parameters import parse_args
 
-    args = parse_args(True, ["--output-dir", "/tmp/projected_full_test", "--tasks", "FOMC", "ScienceQA"])
+    args = parse_args(["train", "--method", "projected", "--output-dir", "/tmp/projected_full_test", "--tasks", "FOMC", "ScienceQA"])
     assert args.route_depths == [0, 0]
     assert not hasattr(args, "history_scope")

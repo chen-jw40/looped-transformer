@@ -49,7 +49,8 @@ class VllmWorkerTests(unittest.TestCase):
                         "vllm.lora.request": fake_request,
                         "ouro_pipeline.metrics": fake_metrics}
         with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, replacements):
-            worker = importlib.import_module("scripts.evaluate_continual_vllm")
+            from scripts.parameters import parse_args
+            worker = importlib.import_module("ouro_pipeline.vllm_worker")
             root = Path(temp)
             checkpoint = root / "checkpoints" / "01_after_FOMC"
             checkpoint.mkdir(parents=True)
@@ -64,8 +65,8 @@ class VllmWorkerTests(unittest.TestCase):
             (root / "summary.json").write_text(json.dumps(summary))
             with patch.object(worker.AutoTokenizer, "from_pretrained", return_value=FakeTokenizer()), \
                  patch.object(worker, "gpu_budget", return_value=(64, 0.85, 95.0, 96.0)):
-                worker.main(["--run-dir", str(root), "--checkpoint", "01_after_FOMC",
-                             "--loop-depth", "4", "--tasks", "FOMC"])
+                worker.run(parse_args(["worker","--run-dir", str(root), "--checkpoint", "01_after_FOMC",
+                             "--loop-depth", "4", "--tasks", "FOMC"]))
             result = json.loads((root / "summary.json").read_text())
             self.assertEqual(result["evaluations"]["01_after_FOMC"]["FOMC"]["accuracy"], 1.0)
             self.assertEqual(result["evaluation_runtime"]["01_after_FOMC"]["4"]["batch_size"], 64)
@@ -75,13 +76,13 @@ class VllmWorkerTests(unittest.TestCase):
             (full_checkpoint / "config.json").write_text("{}")
             with patch.object(worker.AutoTokenizer, "from_pretrained", return_value=FakeTokenizer()), \
                  patch.object(worker, "gpu_budget", return_value=(64, 0.85, 95.0, 96.0)):
-                worker.main(["--run-dir", str(root), "--checkpoint", "02_after_FOMC",
-                             "--loop-depth", "4", "--tasks", "FOMC"])
+                worker.run(parse_args(["worker","--run-dir", str(root), "--checkpoint", "02_after_FOMC",
+                             "--loop-depth", "4", "--tasks", "FOMC"]))
             self.assertEqual(FakeLLM.last_kwargs["model"], str(full_checkpoint))
             self.assertTrue(FakeLLM.last_kwargs["hf_overrides"]["use_cache"])
             self.assertNotIn("enable_lora", FakeLLM.last_kwargs)
-            sys.modules.pop("scripts.evaluate_continual_vllm", None)
-            sys.modules.pop("scripts.evaluate_base", None)
+            sys.modules.pop("ouro_pipeline.vllm_worker", None)
+            sys.modules.pop("ouro_pipeline.base_evaluation", None)
 
 
 if __name__ == "__main__":

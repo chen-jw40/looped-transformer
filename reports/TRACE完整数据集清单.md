@@ -12,7 +12,7 @@
 SHA-256：   11152d50f8a093b1fc9c6c924ec207915d173b9e2d715396ec8f8a837e2668a8
 ```
 
-`scripts/validate_trace_complete.py` 已检查每个标准任务都包含可解析的
+原完整性检查已检查每个标准任务都包含可解析的
 `train.json`、`eval.json` 和 `test.json`，并验证每条记录都有字符串类型的
 `prompt` 与 `answer`。完整性检查结果为 `complete: true`。
 
@@ -94,7 +94,7 @@ final_forgetting_from_best
 先运行小规模八任务遗忘 pilot：
 
 ```bash
-qsub pbs/05_trace_all_tasks_forgetting_pilot.pbs
+python3 scripts/experiment.py train --method lora --output-dir runs/trace_pilot --train-limit 200 --eval-limit 100
 ```
 
 该 pilot 每任务固定抽取 200 条训练数据、100 条评估数据，用于验证完整闭环。
@@ -102,7 +102,7 @@ qsub pbs/05_trace_all_tasks_forgetting_pilot.pbs
 完整 5,000 条/任务版本：
 
 ```bash
-qsub pbs/06_trace_all_tasks_full.pbs
+qsub -v METHOD=lora,RUN_DIR=runs/trace_all_tasks_full pbs/train.pbs
 ```
 
 完整版本计算量很大，只有在 FOMC 单任务、两任务和八任务 pilot 依次通过后才应提交。

@@ -1,193 +1,119 @@
-# Ouro continual-learning evaluation pipeline
+# Ouro 八任务持续学习实验
 
-This repository implements the baseline in gated stages: model acceptance, data
-acceptance, shared-LoRA smoke test, FOMC overfit, and FOMC → ScienceQA continual
-learning. It also includes LoRA and full-weight historical projection runs.
+项目只使用 PBS 和 Python。唯一可执行入口是 `scripts/experiment.py`，所有命令参数、默认值、任务顺序、生成长度和主指标集中在 `scripts/parameters.py`。核心训练、推理和投影实现位于 `ouro_pipeline/`，辅助代码位于 `scripts/`；PBS 只申请资源并调用统一入口。
 
-The complete official TRACE archive is available under
-`data/TRACE/TRACE-Benchmark/`. See `reports/TRACE完整数据集清单.md` for all eight
-continual-learning tasks, the Lima replay set, split sizes, long-input policy,
-and forgetting metrics.
+## 训练方法
 
-## Pinned inputs
+| `--method` | 方法 | 默认学习率 |
+|---|---|---:|
+| `full` | 无约束全参数微调 | 1e-5 |
+| `projected` | 全参数 task-depth 历史激活投影 | 1e-5 |
+| `lora` | 同一个共享 LoRA 连续训练 | 1e-4 |
+| `grouped` | 按深度配置的共享 LoRA，可选历史投影 | 1e-4 |
 
-- Model: `ByteDance/Ouro-1.4B` at `574fa66cb8bf5abdc979642d01cf2b79b16bfab1`
-- TRACE: `462e39f616134f4f819efeb3baea8638c03c7db4`
-- Data protocol: `LLM-CL-Benchmark_5000`
-- GPU image: NVIDIA PyTorch `25.01-py3`, SHA-256 recorded in `containers/SHA256SUMS`
-- Runtime: Python 3.12, CUDA 12.8, PyTorch 2.6.0a0, Transformers 4.55.0, PEFT 0.17.1
+默认任务顺序：FOMC → ScienceQA → NumGLUE-cm → NumGLUE-ds → C-STANCE → MeetingBank → Py150 → 20Minuten。默认每任务 5000 个训练样本、1 epoch、K=4、micro batch=1、gradient accumulation=16、max_length=4096。方法、任务、样本数和训练超参数均可从统一 CLI 覆盖。
 
-Downloaded artifact hashes are recorded in `ARTIFACTS.sha256`. A static scan of
-the two trusted remote-code files found no process execution, network access, or
-runtime `eval`/`exec` calls.
+默认训练时使用当前任务的 `eval.json` 做低频 early stopping：固定 seed=42 选择最多 128 个验证样本，按答案 token 的交叉熵选择权重。至少每 150 个 optimizer steps 检查一次，每任务最多 6 次，并包含最终更新；连续 2 次无至少 0.001 的改善时停止，恢复所选最佳权重，再进入下一个任务。5000 样本、1 epoch、accumulation=16 时最多在第 150、300、313 个更新检查，共 3 次。验证不做文本生成，不使用 test。`--epochs` 是每任务最大训练轮数，early stopping 不会额外增加轮数。`--no-early-stopping` 可关闭。
 
-The pinned Ouro source used the pre-4.55 writable `Cache.key_cache` API. The
-local `modeling_ouro.py` contains a minimal compatibility patch that maps each
-physical-layer/UT-step cache slot to a Transformers 4.55 `DynamicLayer`. Model
-weights are unchanged; `scripts/validate_ouro.py` tests the patched cache against
-the no-cache logits.
+训练完成后默认仅在最终 checkpoint 上评估完整 `test.json` 的八个任务。`--checkpoint-scope all` 可评估全部阶段，以计算 BWT 和遗忘；仅测试最终 checkpoint 时无法估计这些指标。`--train-only` 只训练。
 
-Miyabi-G is ARM64. The public `torch==2.6.0` ARM64 wheel is CPU-only, so the
-formal jobs use the pinned NVIDIA container. `.venv-ouro` is only for data
-preparation and CPU tests; `.venv-ouro-gpu` inherits CUDA PyTorch from the image.
-
-## Reproduce setup
+查看完整参数以及运行前的解析结果：
 
 ```bash
-bash scripts/setup_env.sh
-bash scripts/fetch_assets.sh
-bash scripts/fetch_trace_data.sh
-bash scripts/setup_gpu_env.sh
+python3 scripts/experiment.py train --help
+python3 scripts/experiment.py train --method projected --output-dir runs/new_projected --dry-run
+python3 scripts/experiment.py evaluate --help
 ```
 
-Validate all four datasets and inspect overlength counts:
+## PBS 作业
+
+仅保留五个通用 PBS 文件：
+
+| 文件 | 用途 | `qsub -v` 参数 |
+|---|---|---|
+| `pbs/train.pbs` | 四种方法训练，再测试 | `RUN_DIR`，可选 `METHOD`、`SEED` |
+| `pbs/evaluate.pbs` | 已有 checkpoint 的独立评估 | `RUN_DIR`、`EVAL_DIR`，可选 `SPLIT`、`CHECKPOINT_SCOPE` |
+| `pbs/test_seeds.pbs` | 已有直接微调 seed42–46 的最终 test | `TEST_SEED` |
+| `pbs/base.pbs` | 未训练模型的八任务基线 | `RUN_DIR` |
+| `pbs/validate.pbs` | GPU 和 Ouro 模型检查 | 无 |
+
+从项目根目录提交；训练输出必须使用新的目录。
 
 ```bash
-PYTHONPATH=. .venv-ouro/bin/python scripts/validate_data.py \
-  --data-root data/TRACE/TRACE-Benchmark/LLM-CL-Benchmark_5000
+qsub -v METHOD=full,SEED=42,RUN_DIR=runs/new_full_seed42 pbs/train.pbs
+qsub -v METHOD=projected,SEED=42,RUN_DIR=runs/new_projected_seed42 pbs/train.pbs
+qsub -v METHOD=lora,SEED=42,RUN_DIR=runs/new_lora_seed42 pbs/train.pbs
+qsub -v METHOD=grouped,SEED=42,RUN_DIR=runs/new_grouped_seed42 pbs/train.pbs
+
+qsub -v RUN_DIR=runs/new_full_seed42,EVAL_DIR=runs/new_full_seed42_test,SPLIT=test pbs/evaluate.pbs
+qsub -v TEST_SEED=42 pbs/test_seeds.pbs
 ```
 
-ScienceQA contains six training examples longer than 1024 tokens (maximum 1073),
-so formal jobs use a sequence limit of 1152 and never truncate answers.
-
-## Gated execution
-
-Run each command only after the preceding job passes:
+PBS 中只有少量作业身份参数；修改其他超参数可直接在其 Python 调用中添加 CLI 参数，所有选项仍由同一个参数注册表定义。GPU 主机上也可直接使用 Python：
 
 ```bash
-qsub pbs/01_validate_ouro.pbs
-qsub pbs/02_fomc_overfit.pbs
-qsub pbs/03_fomc_pilot.pbs
-qsub pbs/04_fomc_scienceqa.pbs
-qsub pbs/05_trace_all_tasks_forgetting_pilot.pbs
-qsub pbs/06_trace_all_tasks_full.pbs
+python3 scripts/experiment.py train --method full --output-dir runs/new_full --epochs 3
+python3 scripts/experiment.py evaluate --run-dir runs/new_full --checkpoint-scope all
+python3 scripts/experiment.py base --output-dir runs/base_k4
 ```
 
-The first job checks K=1/2/4 execution counts, parameter sharing, cache/no-cache
-logits, shared trajectories, generation, final-exit loss, LoRA gradients, and one
-optimizer update. The 32-example job evaluates the exact same deterministic
-training subset before and after fitting. The training jobs use one adapter throughout, with one physical
-`self_attn.o_proj` adapter per layer and no replay or projection.
+Python 自动启动固定的 PyTorch/vLLM Apptainer 容器。训练进程退出释放 GPU 后再启动 vLLM；每个 checkpoint/深度独立运行。没有独立 shell 启动脚本。
 
-## Depth-aware projected LoRA
+## 已有五次直接微调的 test
 
-`scripts/run_shared_lora_grouped_depth.py` keeps one fixed-budget PEFT LoRA and
-uses all recurrent gradients at fixed K=4. In `task-depth` mode each task
-contributes activation history only at its assigned `--route-depths` entry
-(these are basis sampling depths, not gradient gates). `all-depths` collects
-all four steps; `none` is the unprotected control.
-The historical union uses rank-revealing SVD. After AdamW, actual A and B
-updates are constrained against task-entry factors so BA U stays constant
-within the recorded numerical tolerance. Full-rank A0 U can freeze B;
-constraint ranks and errors are recorded per task. This local linear
-invariant does not guarantee constant outputs of the entire recurrent model.
-Stage one has no constraint and follows ordinary SFT exactly.
-Superseded routing code/results are recoverable in
-`archive/superseded_depth_route_20260921/`.
-
-The first full-data ordinary baseline uses the shortest-sequence TRACE task,
-NumGLUE-ds (5000 train / 164 validation / 325 held-out test):
+历史 source 路径登记在 `TEST_SOURCES`。只读取已训练的 `08_after_20Minuten`，不重新训练，不追溯执行 early stopping。每个 seed 只评估一次完整八任务 test，输出到 `runs/20261005_direct_finetune_k4_5seeds_test/seedXX/`。checkpoint 使用指向原权重的链接，不复制大模型。已有验证预测和汇总不会被替换。
 
 ```bash
-qsub pbs/10_numglue_ds_full_baseline.pbs
+python3 scripts/experiment.py test-seeds --seed 42 --prepare-only
+python3 scripts/experiment.py test-seeds --seed 42 --dry-run
+qsub -v TEST_SEED=43 pbs/test_seeds.pbs
+qsub -v TEST_SEED=44 pbs/test_seeds.pbs
+qsub -v TEST_SEED=45 pbs/test_seeds.pbs
+qsub -v TEST_SEED=46 pbs/test_seeds.pbs
 ```
 
-It trains the original continuously shared LoRA without projection or replay.
-The validation split is used during development; the test split remains held
-out until the protocol is frozen.
+最后完成的 seed 自动汇总五次结果，生成 `test_scores.csv`、`statistics.json`、`summary.md`；也可手动执行 `python3 scripts/experiment.py summarize`。完成标记前会将每条实际预测的 prompt/reference/index 与 test.json 核对。
 
-The projected run records per-layer retained ranks, residuals, saturation,
-basis storage, merge consistency, the performance matrix, and forgetting in
-its `summary.json`. Validate the mathematical helpers before submission:
+## 评估设置
+
+完整 test、不抽样，temperature=0，默认 batch=64、GPU memory utilization=0.85。每个任务的生成上限在 `MAX_NEW_TOKENS` 中统一管理：FOMC/C-STANCE=8，ScienceQA/MeetingBank=1024，NumGLUE-cm/ds=32，Py150=256，20Minuten=512。
+
+分类及数值任务使用 accuracy，MeetingBank 使用 ROUGE-L，Py150 使用 fuzzy similarity，20Minuten 使用 SARI，同时保留 BLEU/ROUGE 等辅助指标。宏平均先统一为 0–100 分，五次运行使用样本标准差（ddof=1）。历史汇总若没有声明 `primary_metrics`，其原有 ROUGE-L 主指标口径仍可读取。
+
+输入保留最多 4095 个 prompt token 加 BOS。长文本保留开头，Py150 保留末尾；截断方向和数量记录在结果中。对历史运行改变评估 split 必须指定单独的 `--output-dir`，以免混合 eval/test 结果。
+
+`result/` 是用户明确授权后才能写入的归档目录，规则见 `AGENTS.md`。所有自动输出默认位于 `runs/`。
+
+## 投影与模型协议
+
+全参数训练使用 FP32 参数和 AdamW 状态、BF16 autocast、gradient checkpointing。K=4 时物理运行四次共享层，并以最后一次输出计算答案 loss。全参数投影默认对所有 linear 的更新施加历史子空间约束，route depths 默认 `0 0 1 1 2 2 3 3`；`--projection-scope o-proj` 可只保护注意力输出投影。历史基由 rank-revealing SVD 合并，默认每深度最大 rank=128。
+
+这些是局部 `W U`/LoRA 更新约束，不能保证整个模型的旧任务输出不变；embedding 和 norm 等未投影参数仍可改变。每个阶段保留投影诊断、basis 和 checkpoint。
+
+## 环境与输入
+
+- Ouro-1.4B revision：`574fa66cb8bf5abdc979642d01cf2b79b16bfab1`。
+- TRACE revision：`462e39f616134f4f819efeb3baea8638c03c7db4`。
+- 数据协议：`LLM-CL-Benchmark_5000`，数据位于 `data/TRACE/TRACE-Benchmark/`。
+- PyTorch 容器：`containers/nvidia-pytorch-25.01-py3.sif`，哈希见 `containers/SHA256SUMS`。
+- vLLM 容器：`containers/nvidia-vllm-26.02-py3.sif`。
+- Miyabi-G 使用 ARM64；公共 ARM64 torch wheel 用于 CPU 检查，训练使用容器内 CUDA torch。
 
 ```bash
-python -m unittest discover -s tests -p 'test_*.py' -v
+python3 scripts/experiment.py setup cpu
+python3 scripts/experiment.py setup assets
+python3 scripts/experiment.py setup data
+python3 scripts/experiment.py setup gpu
+python3 scripts/experiment.py validate --kind data
+qsub pbs/validate.pbs
 ```
 
-Each continual-learning pipeline writes one checkpoint per completed task,
-`summary.json`, and raw JSONL predictions. For a two-task LoRA run, the
-checkpoints are `01_after_FOMC` and `02_after_ScienceQA`.
-FOMC uses strict string equality. ScienceQA uses the first
-character for answer accuracy and also reports the TRACE BLEU/ROUGE reasoning
-metrics. Validation data is the default; use `--eval-split test` only for a fixed
-final report after hyperparameters are frozen.
+Ouro 本地 remote-code 已针对 Transformers 的 DynamicLayer cache 做过兼容补丁，模型权重不变。重新下载模型后仍需保留该兼容实现；模型检查覆盖循环执行数、cache/no-cache logits 和共享轨迹。
 
-TRACE evaluation runs in vLLM after training has released the GPU. The PBS jobs
-use `scripts/train_and_eval_vllm.sh` to run both phases; training Python entry
-points alone save checkpoints and leave evaluation pending. Existing runs can
-be evaluated with `python3 scripts/run_vllm_evaluations.py --run-dir RUN_DIR`
-from a GPU host shell. Each vLLM worker loads one checkpoint at one recurrent
-depth and exits before the next worker starts. On approximately 96 GiB of free
-GPU memory, the automatic request batch is 64 with at most 85% device memory
-assigned to vLLM. The worker reads actual free memory at startup and chooses
-smaller batches on less available memory; vLLM may schedule fewer than 64
-requests concurrently when their contexts are long. `--batch-size` and
-`--gpu-memory-utilization` override those limits on the evaluation command.
-
-## Full fine-tuning controls
-
-The two full-weight entry points use the same task order, answer-only final-exit
-loss, FP32 trainable parameters and AdamW states, BF16 autocast, gradient
-checkpointing, and checkpoint/evaluation protocol. They require one CUDA GPU
-with BF16 support. Unlike adapter checkpoints, each stage saves a full FP32
-model; Ouro-1.4B needs roughly 5.6 GB of checkpoint storage per stage.
-Run these commands inside a GPU allocation:
+评分可从保存的预测重算，无需推理：
 
 ```bash
-bash scripts/train_and_eval_vllm.sh full \
-  --output-dir runs/full_unconstrained --eval-limit 128
-
-bash scripts/train_and_eval_vllm.sh projected \
-  --output-dir runs/full_task_depth --eval-limit 128
+python3 scripts/experiment.py recompute runs/your_run
 ```
 
-Both commands train the same eight TRACE tasks with K=4, 5000 training samples
-per task, gradient accumulation 16, and vLLM validation evaluation. The second
-command samples historical input activations separately at route depths
-`0 0 1 1 2 2 3 3`. At each new task, it protects the union of bases collected
-at every earlier task's selected depth. This matters because all recurrent
-passes share the same physical weights. The basis rank limit applies
-separately at each depth, so the union across depths can be larger; the
-actual union rank is logged per layer.
-Here `--loops=4` sets `total_ut_steps=4`, so the local Ouro implementation
-physically runs all four passes. Training and generation explicitly select the
-last output with `exit_at_step=3`; `early_exit_threshold` has no effect on
-these runs. The route depths are zero-based sampling steps, not early exits.
-After each AdamW step, each protected linear weight is corrected to satisfy
-`W U = W_task_entry U`; a protected linear bias is kept at its task-entry value.
-The first task has no constraint. `--route-depths` can override the schedule;
-`--projection-scope o-proj` restricts the protection to the same physical
-projection modules used by the LoRA experiments. The default `all-linear`
-also covers attention, MLP, output head, and exit-gate linear weights.
-
-All model parameters remain trainable in both runs. Embeddings and norm weights
-have no activation-subspace correction, so the local `W U` invariant is not a
-global old-task output guarantee. The projected run saves basis checkpoints and
-per-stage constraint ranks/errors plus a list of unprojected trainable
-parameters in `summary.json`. Use the same evaluation settings for both runs
-when comparing them. Full checkpoints include the Ouro remote-code files so
-vLLM can load each checkpoint directly.
-
-## Training GPU memory in W&B
-
-The shared LoRA, grouped-depth LoRA, and both full-weight training entry points
-log GPU memory at every optimizer step when W&B is enabled. The
-`train/gpu/allocated_gib` and `train/gpu/reserved_gib` metrics are current
-PyTorch allocations. `train/gpu/peak_allocated_gib` and
-`train/gpu/peak_reserved_gib` are peaks since the previous optimizer step.
-`train/gpu/peak_reserved_pct` compares that peak with device capacity.
-`train/gpu/device_used_gib`, `train/gpu/device_total_gib`, and
-`train/gpu/device_used_pct` describe the whole GPU, including other processes.
-Use `--wandb-mode online` with a `WANDB_API_KEY` to upload metrics, or
-`--wandb-mode offline` to save them locally. Jobs explicitly set to
-`--wandb-mode disabled` do not create W&B logs.
-
-For both full-weight runs, each checkpoint evaluated by vLLM also uploads
-`eval/performance_matrix` as a W&B table containing every evaluated
-checkpoint and previously seen task. The current row is logged as scalar
-`eval/<metric>/<task>` values, with `eval/stage` and
-`eval/macro_average_available_tasks`. The complete matrix is also kept in
-the W&B run summary and local `summary.json`. TRACE uses accuracy for five
-classification tasks, ROUGE-L for MeetingBank and 20Minuten, and similarity
-for Py150. These evaluation logs arrive after the training phase, when the
-standalone vLLM evaluator completes each checkpoint.
+目录职责：`ouro_pipeline/` 保留模型、训练、推理评测、指标；`scripts/experiment.py` 是命令入口，`scripts/` 中其他模块负责统一参数配置、容器启动、环境准备、数据及模型检查、五次运行测试调度、报告和统计汇总。辅助模块由统一入口调用，不单独维护参数解析。

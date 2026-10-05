@@ -1,0 +1,16 @@
+#!/bin/bash
+#PBS -N ouro_train
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=24:00:00
+#PBS -j oe
+set -euo pipefail
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+
+# Common defaults and all task/early-stop parameters live in parameters.py.
+# METHOD: full / projected / lora / grouped; RUN_DIR must be a new directory.
+python3 scripts/experiment.py train \
+    --method "${METHOD:-full}" \
+    --seed "${SEED:-42}" \
+    --output-dir "${RUN_DIR:?Set RUN_DIR with qsub -v}"

@@ -1,0 +1,16 @@
+#!/bin/bash
+#PBS -N ouro_evaluate
+#PBS -q regular-g
+#PBS -W group_list=gn77
+#PBS -l select=1
+#PBS -l walltime=04:00:00
+#PBS -j oe
+set -euo pipefail
+cd "${PBS_O_WORKDIR:?Submit from the repository root}"
+
+# Separate outputs protect existing validation results. Final checkpoint by default.
+python3 scripts/experiment.py evaluate \
+    --run-dir "${RUN_DIR:?Set source RUN_DIR with qsub -v}" \
+    --output-dir "${EVAL_DIR:?Set a separate EVAL_DIR with qsub -v}" \
+    --split "${SPLIT:-test}" \
+    --checkpoint-scope "${CHECKPOINT_SCOPE:-final}"

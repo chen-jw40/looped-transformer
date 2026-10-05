@@ -9,16 +9,9 @@ import torch
 from torch.utils.data import Dataset
 
 
-TASKS = (
-    "C-STANCE",
-    "FOMC",
-    "MeetingBank",
-    "Py150",
-    "ScienceQA",
-    "NumGLUE-cm",
-    "NumGLUE-ds",
-    "20Minuten",
-)
+from scripts.parameters import TASKS
+
+
 REPLAY_DATASETS = ("Lima",)
 
 
