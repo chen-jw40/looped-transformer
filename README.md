@@ -27,11 +27,12 @@ python3 scripts/experiment.py evaluate --help
 
 ## PBS 作业
 
-仅保留五个通用 PBS 文件：
+通用 PBS 文件及独立实验配置：
 
 | 文件 | 用途 | `qsub -v` 参数 |
 |---|---|---|
 | `pbs/train.pbs` | 四种方法训练，再测试；默认全深度 Projected | `RUN_DIR`，可选 `METHOD`、`SEED` |
+| `pbs/train_adaptive.pbs` | 可重选历史联合基；默认 joint_greedy | `RUN_DIR`，可选 `BASIS_STRATEGY`、`SEED` |
 | `pbs/evaluate.pbs` | 已有 checkpoint 的独立评估 | `RUN_DIR`、`EVAL_DIR`，可选 `SPLIT`、`CHECKPOINT_SCOPE` |
 | `pbs/test_seeds.pbs` | 已有直接微调 seed42–46 的最终 test | `TEST_SEED` |
 | `pbs/base.pbs` | 未训练模型的八任务基线 | `RUN_DIR` |
@@ -133,6 +134,45 @@ python3 scripts/experiment.py summarize-study --output-root runs/your_osft_study
 历史 `runs/20261009_projected_depth_ablations/last` 使用 rank 上限 512、16 vectors/call、1024 vectors/layer，是总容量上限对齐的对照，不与新 last128 合并统计，也不把历史 summary 改写为 128。短序列及基饱和会影响实际采样数和约束秩，分析需结合 `sampled_vectors_by_depth`、`basis_updates`、`history_union_ranks`。
 
 这些是局部 `W U` 更新约束，不能保证整个模型的旧任务输出不变；embedding 和 norm 等未投影参数仍可改变。每个阶段保留投影诊断、basis 和 checkpoint。
+
+### 可重选的历史联合基
+
+默认 `--basis-strategy append` 继续使用上述累计基。新策略 `joint_greedy` 和 `joint_pca` 使用
+`ouro_pipeline/adaptive_subspace.py`，支持 `--basis-depth-mode all` 或 `last`，不接受任务路由。
+任务结束并恢复最佳权重后，继续复用现有校准前向和模块输入 hook；当前校准 batch size 为 1，
+各深度使用相同的位置采样。每任务、每深度的未中心化二阶统计归一化到 trace=1，再按历史任务数等权合并。
+低秩历史摘要保存方向、特征值、压缩前 trace 和任务计数，截断后不重新归一化谱值。
+
+`history_rank` 是每深度摘要的 rank 上限，`basis_max_rank` 是每物理模块最终联合保护基的 rank 上限，
+都受输入维度和数值秩限制。旧方向允许被替换；历史已丢失的能量无法恢复，不保证旧约束永久保留。
+`basis_residual_tolerance` 仅用于 append 策略。joint 策略按独立方向预算选择，深度权重固定为均匀权重。
+
+- `joint_greedy`：每个候选先去掉已选空间，再以所有深度的新增覆盖收益评分；保存来源计数及各深度实际覆盖率。
+  来源计数只是候选标签，不表示该深度独占的保护维度。
+- `joint_pca`：对相同摘要加权拼接的因子求主成分。`--basis-svd-method exact` 给出该摘要覆盖目标的谱最优解；
+  默认 `randomized` 是近似求解（8 维 oversampling、2 次迭代，小矩阵使用精确 SVD）。PCA 不赋予方向来源计数。
+
+下一任务固定 Q，复用 AdamW 后的 `W Q = W_task_entry Q` 约束。训练仍为 FP32 主权重、BF16 autocast。
+摘要常驻 CPU，在任务边界逐模块搬到模型设备计算；只把最终 Q 交给训练投影器。summary 记录覆盖率、
+实际 rank、摘要保留能量、构基耗时及历史摘要/保护基的分别存储量。R=H=512、四深度时，主要方向矩阵
+约占单组 rank512 基的 5 倍存储，不属于等总内存对照。
+
+新状态保存为独立的 `adaptive_v1` 格式，含 history 和 Q；`AdaptiveBasisStore.load()` 可恢复后继续构基。
+训练入口的 `--resume` 仍只支持 full，尚未提供 projected 自动断点续训。评估读取普通模型 checkpoint，
+无需加载历史摘要。旧 basis 文件不迁移。
+
+独立 PBS 默认最终 rank512、每深度 history rank512、64 条校准样本、每次 4 个向量、每深度最多 256 个向量，
+保持现有 all 的采样预算；12 小时时限和实际 GPU 构基开销仍需正式实测。运行前可预览：
+
+```bash
+PBS_DRY_RUN=1 bash pbs/train_adaptive.pbs
+PBS_DRY_RUN=1 BASIS_STRATEGY=joint_pca bash pbs/train_adaptive.pbs
+# 以下命令会提交作业；使用独立的新输出目录。
+qsub -v SEED=42,RUN_DIR=runs/joint_greedy_seed42 pbs/train_adaptive.pbs
+qsub -v BASIS_STRATEGY=joint_pca,SEED=42,RUN_DIR=runs/joint_pca_seed42 pbs/train_adaptive.pbs
+```
+
+可把独立 PBS 的 `basis_depth_mode` 改为 last，比较只使用最后深度的历史重选，区分历史更新与四深度联合选择的收益。
 
 ## 环境与输入
 

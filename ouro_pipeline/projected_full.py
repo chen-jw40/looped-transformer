@@ -45,22 +45,33 @@ def iter_full_linears(model, scope="all-linear"):
 class HistoricalFullWeightProjection:
     """After AdamW, enforce W U = W_task_entry U for each selected linear.
 
-    U is the orthogonal union of historical activation bases across stored
-    loop depths. Every task can contribute to every depth. This local invariant does not constrain
+    U is the orthogonal union of historical depth banks, or a preselected joint
+    basis. This local invariant does not constrain
     non-linear parameters or guarantee unchanged recurrent-network outputs.
     """
 
-    def __init__(self, model, bases, scope="all-linear"):
+    def __init__(self, model, bases, scope="all-linear", joint_bases=None):
+        if joint_bases is not None and bases:
+            raise ValueError("Provide either depth banks or joint bases, not both")
         self.constraints = []
+        self.joint = joint_bases is not None
         self.steps = 0
         self.max_relative_error = 0.0
         self.max_absolute_error = 0.0
         self.source_depths = sorted({int(key.rsplit("@ut", 1)[1]) for key, basis in bases.items()
                                      if "@ut" in key and basis.numel()})
         for key, module in iter_full_linears(model, scope=scope):
-            basis = union_basis(bases, key)
+            basis = joint_bases.get(key) if self.joint else union_basis(bases, key)
             if basis is None:
                 continue
+            if self.joint:
+                if not torch.isfinite(basis).all() or basis.ndim != 2:
+                    raise ValueError(f"{key}: invalid joint basis")
+                identity = torch.eye(basis.shape[1], device=basis.device, dtype=basis.dtype)
+                if not torch.allclose(basis.T @ basis, identity, atol=1e-4, rtol=1e-4):
+                    raise ValueError(f"{key}: joint basis must be orthonormal")
+                if not basis.numel():
+                    continue
             weight = module.weight
             if weight.dtype != torch.float32:
                 raise ValueError(f"{key}: strict full-weight projection requires FP32 weights")
@@ -96,6 +107,7 @@ class HistoricalFullWeightProjection:
             "optimizer_steps_checked": self.steps,
             "protected_linear_weights": len(self.constraints),
             "historical_basis_depths": self.source_depths,
+            "basis_representation": "joint" if self.joint else "depth_banks",
             "history_union_ranks": {key: u.shape[1] for key, _, u, _, _, _ in self.constraints},
             "max_WU_history_scaled_error": self.max_relative_error,
             "max_WU_history_absolute_error": self.max_absolute_error,

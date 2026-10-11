@@ -43,6 +43,10 @@ def training_config(args):
               if key not in {"command", "dry_run", "train_only", "resume"}}
     config["output_dir"] = str(args.output_dir)
     config["primary_metrics"] = PRIMARY_METRICS
+    if getattr(args, "basis_strategy", "append") == "append":
+        # Preserve legacy protocol dictionaries, including full-run resume.
+        for key in ("basis_strategy", "history_rank", "basis_svd_method"):
+            config.pop(key, None)
     if args.method == "full":
         # Do not change the saved protocol for task-boundary recovery of full runs.
         config.pop("basis_depth_mode", None)
@@ -112,8 +116,13 @@ def parse_args(argv=None):
     train.add_argument("--stat-vectors-per-layer", type=int, default=256,
                        help="Maximum activation vectors per physical linear module per depth")
     train.add_argument("--basis-max-rank", type=int, default=128,
-                       help="Cumulative rank cap per bank: per depth for all/task, per module for last")
+                       help="append: cap per depth bank; joint strategies: cap per module's final joint basis")
     train.add_argument("--basis-residual-tolerance", type=float, default=0.05)
+    train.add_argument("--basis-strategy", choices=("append", "joint_greedy", "joint_pca"), default="append",
+                       help="append: permanent depth banks; joint_*: reselect a joint basis from historical spectra")
+    train.add_argument("--history-rank", type=int, default=512,
+                       help="Per-depth historical spectrum rank for joint strategies")
+    train.add_argument("--basis-svd-method", choices=("exact", "randomized"), default="randomized")
     train.add_argument("--env-file", default=".env")
     train.add_argument("--wandb-project", default="ouro-continual-learning")
     train.add_argument("--wandb-entity")
@@ -209,7 +218,7 @@ def parse_args(argv=None):
                 "gradient_accumulation", "epochs", "max_length", "max_new_tokens", "batch_size",
                 "stat_samples", "stat_vectors_per_call", "stat_vectors_per_layer", "basis_max_rank",
                 "early_stopping_steps", "early_stopping_max_evals", "early_stopping_samples", "early_stopping_patience",
-                "olora_rank"]
+                "olora_rank", "history_rank"]
     for name in positive:
         value = getattr(args, name, None)
         values = value if isinstance(value, list) else [value]
@@ -243,6 +252,9 @@ def parse_args(argv=None):
         args.eval_loops = args.eval_loops or args.loops
         args.learning_rate = args.learning_rate if args.learning_rate is not None else 1e-5
         args.basis_depth_mode = args.basis_depth_mode or ("task" if args.route_depths is not None else "all")
+        if args.basis_strategy != "append":
+            if args.method != "projected" or args.basis_depth_mode == "task" or args.route_depths is not None:
+                parser.error("Joint basis strategies require projected with all or last depths and no task routes")
         if (args.basis_depth_mode == "task" or args.method == "full") and args.route_depths is None:
             args.route_depths = [ROUTE_DEPTHS[TASKS.index(t)] for t in args.tasks]
         args.eval_seen_only = True

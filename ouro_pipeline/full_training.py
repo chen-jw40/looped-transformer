@@ -17,6 +17,7 @@ from ouro_pipeline.data import AnswerOnlyCollator, PromptAnswerDataset, fixed_su
 from ouro_pipeline.modeling import load_ouro, load_tokenizer, set_loop_count
 from ouro_pipeline.projected_full import HistoricalFullWeightProjection, iter_full_linears
 from ouro_pipeline.subspace import BasisStore, FullDepthActivationCollector
+from ouro_pipeline.adaptive_subspace import AdaptiveBasisStore
 
 
 from scripts.parameters import training_config
@@ -53,6 +54,7 @@ def collect_history(model, tokenizer, records, args, task, depth):
 
 def run(args):
     projected = args.method == "projected"
+    adaptive = projected and args.basis_strategy != "append"
     osft = args.method == "osft"
     olora = args.method == "olora"
     if args.output_dir.resolve().is_relative_to(Path("result").resolve()):
@@ -89,11 +91,13 @@ def run(args):
         olora_controller = ContinualOLoRA(model, args.olora_rank, args.olora_alpha,
                                          args.olora_dropout, args.olora_orthogonality_weight,
                                          args.olora_norm_weight)
-    bases = BasisStore() if projected else None
+    bases = (AdaptiveBasisStore(args.history_rank, args.basis_strategy, args.basis_svd_method)
+             if adaptive else BasisStore() if projected else None)
     summary = {
         "config": training_config(args),
         "method": ("O-LoRA with incremental frozen adapters and input-A overlap regularization" if olora else
                    "OSFT with task-stage weight-SVD budgets" if osft else
+                   f"full fine-tuning with {args.basis_strategy} historical protection" if adaptive else
                    "full fine-tuning with final-depth activation projection" if projected and args.basis_depth_mode == "last" else
                    "full fine-tuning with all-depth activation projection" if projected and args.basis_depth_mode == "all" else
                    "full fine-tuning with task-depth activation projection" if projected else "unconstrained full fine-tuning"),
@@ -167,6 +171,19 @@ def run(args):
             "basis_max_rank_per_module_per_depth": args.basis_max_rank,
             "scope": args.projection_scope,
         }
+        if adaptive:
+            summary["projection_protocol"] = {
+                "basis_depth_mode": args.basis_depth_mode, "basis_strategy": args.basis_strategy,
+                "basis_axes": ["physical_linear_module"],
+                "history_axes": ["physical_linear_module", "loop_depth"],
+                "history_update": "task-equal trace-normalized second moments; truncated spectral merge; reselect directions",
+                "history_rank_per_depth": args.history_rank,
+                "basis_max_rank_per_module": args.basis_max_rank,
+                "svd_method": args.basis_svd_method, "depth_weights": "uniform over collected depths",
+                "stat_vectors_per_module_per_depth": args.stat_vectors_per_layer,
+                "constraint": "W Q = W_task_entry Q; Q fixed during each task",
+                "scope": args.projection_scope,
+            }
         projectable = {id(parameter)
                        for _, module in iter_full_linears(model, scope=args.projection_scope)
                        for parameter in (module.weight, module.bias) if parameter is not None}
@@ -195,7 +212,8 @@ def run(args):
             if olora:
                 olora_controller.begin_task(stage)
             controller = (HistoricalFullWeightProjection(
-                model, bases.bases, scope=args.projection_scope
+                model, {} if adaptive else bases.bases, scope=args.projection_scope,
+                joint_bases=bases.bases if adaptive else None,
             ) if projected else None)
             if osft:
                 controller = StageOSFT(model, stage, len(args.tasks), args.osft_tolerance)
@@ -249,7 +267,11 @@ def run(args):
                     torch.manual_seed(args.seed + stage)
                     activations, sample_count = collect_history(model, tokenizer, records, args, task, route_depth)
                     sampled_vectors_by_depth = {key: value.shape[0] for key, value in activations.items()}
-                    updates = bases.update(activations, args.basis_max_rank, args.basis_residual_tolerance)
+                    if adaptive:
+                        updates = bases.update(activations, args.basis_max_rank,
+                                               device=next(model.parameters()).device)
+                    else:
+                        updates = bases.update(activations, args.basis_max_rank, args.basis_residual_tolerance)
                 basis_path = args.output_dir / "bases" / f"{checkpoint}.pt"
                 bases.save(basis_path)
                 stage_report.update({"basis_source_depth": route_depth, "basis_source_depths": source_depths,
@@ -257,6 +279,8 @@ def run(args):
                                      "statistics_samples": sample_count, "basis_updates": updates,
                                      "sampled_vectors_by_depth": sampled_vectors_by_depth,
                                      "basis_storage_bytes": bases.storage_bytes()})
+                if adaptive:
+                    stage_report["basis_storage_breakdown"] = bases.storage_breakdown()
                 del activations
             stage_report["evaluation"] = "pending"
             summary["stages"].append(stage_report)

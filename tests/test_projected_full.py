@@ -170,14 +170,16 @@ def test_legacy_task_depths_are_explicit_and_validated():
             parse_args([*base, *extra])
 
 
-@pytest.mark.parametrize("mode", ["all", "task", "last"])
-def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path, mode):
+@pytest.mark.parametrize("mode,strategy", [("all", "append"), ("task", "append"), ("last", "append"),
+                                          ("all", "joint_greedy"), ("all", "joint_pca"), ("last", "joint_pca")])
+def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path, mode, strategy):
     """CPU integration: real training, collector, cumulative bases and AdamW constraint."""
     from ouro_pipeline import full_training
     from ouro_pipeline.projected_full import iter_full_linears
     from scripts.parameters import parse_args
     from tests.test_early_stopping import Tokenizer
     from tests.test_osft import tiny_ouro
+    from ouro_pipeline.adaptive_subspace import AdaptiveBasisStore
 
     model = tiny_ouro()
     tokenizer = Tokenizer()
@@ -193,7 +195,8 @@ def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path,
                        "--basis-depth-mode", mode, "--loops", "4", "--no-early-stopping",
                        "--train-limit", "2", "--stat-samples", "2", "--gradient-accumulation", "1",
                        "--stat-vectors-per-layer", "3", "--stat-vectors-per-call", "2",
-                       "--basis-max-rank", "2", "--basis-residual-tolerance", "0"])
+                       "--basis-max-rank", "2", "--basis-residual-tolerance", "0",
+                       "--basis-strategy", strategy, "--history-rank", "3", "--basis-svd-method", "exact"])
     cpu_fork_rng = torch.random.fork_rng
     with patch.object(full_training, "load_ouro", return_value=model), \
          patch.object(full_training, "load_tokenizer", return_value=tokenizer), \
@@ -213,17 +216,26 @@ def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path,
     assert summary["projection_protocol"]["basis_depth_mode"] == mode
     for stage in summary["stages"]:
         assert stage["basis_source_depths"] == depths
-        assert {u["layer"] for u in stage["basis_updates"]} == expected
-        assert all(u["sampled_vectors"] == 3 for u in stage["basis_updates"])
+        update_keys = expected if strategy == "append" else {key.split("@ut")[0] for key in expected}
+        assert {u["layer"] for u in stage["basis_updates"]} == update_keys
+        assert all(u["sampled_vectors"] == 3 * (1 if strategy == "append" else len(depths))
+                   for u in stage["basis_updates"])
         assert all(count == 3 for count in stage["sampled_vectors_by_depth"].values())
         assert all(u["new_rank"] <= 2 for u in stage["basis_updates"])
-    before, after = [BasisStore.load(stage["basis"]).bases for stage in summary["stages"]]
-    assert set(before) == set(after) == expected
-    for key in before:
-        torch.testing.assert_close(after[key] @ (after[key].T @ before[key]), before[key],
-                                   rtol=1e-5, atol=1e-5)
+    store_type = BasisStore if strategy == "append" else AdaptiveBasisStore
+    stores = [store_type.load(stage["basis"]) for stage in summary["stages"]]
+    before, after = [store.bases for store in stores]
+    assert set(before) == set(after) == update_keys
+    if strategy == "append":
+        for key in before:
+            torch.testing.assert_close(after[key] @ (after[key].T @ before[key]), before[key],
+                                       rtol=1e-5, atol=1e-5)
+    else:
+        assert set(stores[-1].history) == expected
+        assert all(h["task_count"] == 2 for h in stores[-1].history.values())
+        assert summary["projection_protocol"]["basis_strategy"] == strategy
     diagnostics = summary["training"][1]["projection_diagnostics"]
-    assert diagnostics["historical_basis_depths"] == depths
+    assert diagnostics["historical_basis_depths"] == (depths if strategy == "append" else [])
     assert diagnostics["protected_linear_weights"] == 9
     assert diagnostics["max_WU_history_scaled_error"] < 1e-5
     assert all(rank <= 2 * len(depths) for rank in diagnostics["history_union_ranks"].values())
