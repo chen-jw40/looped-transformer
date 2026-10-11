@@ -8,11 +8,10 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams, __version__ as vllm_version
-from vllm.lora.request import LoRARequest
 
 from ouro_pipeline.data import fixed_subset, read_split, token_length_report
 from ouro_pipeline.metrics import evaluate_task
-from scripts.parameters import MAX_NEW_TOKENS
+from scripts.parameters import generation_limits
 from ouro_pipeline.evaluation_io import encode_prompt, save_summary
 from ouro_pipeline.vllm_budget import gpu_budget
 
@@ -21,22 +20,22 @@ def run(args):
     with (args.run_dir / "summary.json").open(encoding="utf-8") as handle:
         summary = json.load(handle)
     config = summary["config"]
+    token_caps = generation_limits(config)
     if any(task not in config["tasks"] for task in args.tasks):
         raise ValueError("--tasks must be from the training task order")
     checkpoint_path = args.run_dir / "checkpoints" / args.checkpoint
     if not checkpoint_path.is_dir():
         raise FileNotFoundError(checkpoint_path)
-    is_lora = (checkpoint_path / "adapter_config.json").is_file()
-    if not is_lora and not (checkpoint_path / "config.json").is_file():
-        raise FileNotFoundError(f"Neither a LoRA adapter nor full model exists at {checkpoint_path}")
+    if not (checkpoint_path / "config.json").is_file():
+        raise FileNotFoundError(f"No full model exists at {checkpoint_path}")
     batch_size, utilization, free_gib, total_gib = gpu_budget(
         args.batch_size, args.gpu_memory_utilization)
     tokenizer = AutoTokenizer.from_pretrained(config["model"], trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    max_new_tokens = max(config.get("max_new_tokens") or MAX_NEW_TOKENS[task] for task in args.tasks)
+    max_new_tokens = max(config.get("max_new_tokens") or token_caps[task] for task in args.tasks)
     llm_kwargs = dict(
-        model=str(config["model"] if is_lora else checkpoint_path),
+        model=str(checkpoint_path),
         dtype="bfloat16",
         trust_remote_code=True,
         hf_overrides={"total_ut_steps": args.loop_depth, "use_cache": True,
@@ -46,11 +45,7 @@ def run(args):
         max_num_seqs=batch_size,
         seed=config["seed"],
     )
-    if is_lora:
-        llm_kwargs.update(enable_lora=True, max_lora_rank=config["rank"],
-                          max_loras=1, max_cpu_loras=1)
     llm = LLM(**llm_kwargs)
-    lora_request = (LoRARequest(args.checkpoint, 1, str(checkpoint_path)) if is_lora else None)
     summary["evaluation_engine"] = f"vLLM {vllm_version}, native OuroForCausalLM"
     summary.setdefault("evaluation_runtime", {}).setdefault(args.checkpoint, {})[str(args.loop_depth)] = {
         "batch_size": batch_size,
@@ -68,8 +63,8 @@ def run(args):
         path = args.run_dir / "predictions" / args.checkpoint / f"{task}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".jsonl.tmp")
-        sampling = SamplingParams(temperature=0.0,
-                                  max_tokens=config.get("max_new_tokens") or MAX_NEW_TOKENS[task],
+        sampling = SamplingParams(temperature=config.get("temperature", 0.0),
+                                  max_tokens=config.get("max_new_tokens") or token_caps[task],
                                   detokenize=False)
         with temporary.open("w", encoding="utf-8") as output:
             for offset in range(0, len(records), batch_size):
@@ -79,7 +74,7 @@ def run(args):
                 if not config.get("truncate_long_prompts", True) and any(flag for _, flag in encoded):
                     raise ValueError(f"{task}: prompt exceeds max_length and truncation is disabled")
                 generated = llm.generate([{"prompt_token_ids": ids} for ids, _ in encoded], sampling,
-                                         lora_request=lora_request, use_tqdm=False)
+                                         use_tqdm=False)
                 if len(generated) != len(chunk):
                     raise RuntimeError(f"{task}: expected {len(chunk)} outputs, got {len(generated)}")
                 for index, (record, result, (_, truncated)) in enumerate(zip(chunk, generated, encoded), offset):
@@ -106,4 +101,3 @@ def run(args):
         })
         evaluations[task] = metrics
         save_summary(summary, args.run_dir)
-

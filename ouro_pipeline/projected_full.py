@@ -1,4 +1,4 @@
-"""Task-depth activation constraints for full weight matrices."""
+"""Depth-aware historical activation constraints for full weight matrices."""
 from __future__ import annotations
 
 import re
@@ -6,7 +6,7 @@ import re
 import torch
 from torch import nn
 
-from ouro_pipeline.projected_lora import union_basis
+from ouro_pipeline.projection_utils import union_basis
 
 
 _DECODER_LINEAR = re.compile(r"(?:^|\.)layers\.(\d+)\.(.+)$")
@@ -45,8 +45,8 @@ def iter_full_linears(model, scope="all-linear"):
 class HistoricalFullWeightProjection:
     """After AdamW, enforce W U = W_task_entry U for each selected linear.
 
-    U is the orthogonal union of old task activations collected at their
-    respective route depths. This local invariant does not constrain
+    U is the orthogonal union of historical activation bases across stored
+    loop depths. Every task can contribute to every depth. This local invariant does not constrain
     non-linear parameters or guarantee unchanged recurrent-network outputs.
     """
 

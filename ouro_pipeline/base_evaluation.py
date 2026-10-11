@@ -13,19 +13,20 @@ from ouro_pipeline.data import read_split, token_length_report
 from ouro_pipeline.metrics import evaluate_task
 from ouro_pipeline.vllm_budget import gpu_budget
 
-from scripts.parameters import MAX_NEW_TOKENS
+from scripts.parameters import generation_limits
 from ouro_pipeline.evaluation_io import encode_prompt, save_summary
 
 def run(args):
     loops = args.loop_depth
     tasks = args.tasks
+    token_caps = generation_limits(vars(args))
     if args.output_dir.exists():
         raise FileExistsError(f"output directory already exists: {args.output_dir}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    largest_generation = max(args.max_new_tokens or MAX_NEW_TOKENS[task] for task in tasks)
+    largest_generation = max(args.max_new_tokens or token_caps[task] for task in tasks)
     batch_size, utilization, free_gib, total_gib = gpu_budget(args.batch_size, args.gpu_memory_utilization)
     llm = LLM(
         model=args.model,
@@ -60,12 +61,14 @@ def run(args):
         truncated_count = 0
         path = root / "predictions" / "00_base_untrained" / f"{task}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        sampling = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens or MAX_NEW_TOKENS[task], detokenize=False)
+        sampling = SamplingParams(temperature=args.temperature, max_tokens=args.max_new_tokens or token_caps[task], detokenize=False)
         print(f"Evaluating {task}: split={args.split}, samples={len(records)}, K={loops}", flush=True)
         with path.open("w", encoding="utf-8") as handle:
             for offset in range(0, len(records), batch_size):
                 chunk = records[offset:offset + batch_size]
                 encoded = [encode_prompt(tokenizer, row["prompt"], args.max_length, task) for row in chunk]
+                if not args.truncate_long_prompts and any(truncated for _, truncated in encoded):
+                    raise ValueError(f"{task}: prompt exceeds max_length and truncation is disabled")
                 outputs = llm.generate([{"prompt_token_ids": ids} for ids, _ in encoded], sampling, use_tqdm=False)
                 if len(outputs) != len(chunk):
                     raise RuntimeError(f"{task}: expected {len(chunk)} outputs, got {len(outputs)}")
@@ -86,4 +89,3 @@ def run(args):
 
     summary["stage_status"]["00_base_untrained"]["evaluation"] = "complete"
     save_summary(summary, root)
-

@@ -37,6 +37,17 @@ class DirectFinetuneTestTests(unittest.TestCase):
                 self.assertEqual(summary["evaluations"], {})
                 self.assertEqual((output / "checkpoints" / runner.FINAL_CHECKPOINT).resolve(), checkpoint)
                 runner.prepare(42, root / "test_output")
+                options = runner.parse_args(["test-seeds", "--seed", "42", "--loop-depth", "2",
+                                             "--max-length", "256", "--temperature", "0.4",
+                                             "--max-new-tokens-by-task", "FOMC=17"])
+                with self.assertRaises(ValueError):
+                    runner.prepare(42, root / "test_output", options)
+                _, custom = runner.prepare(42, root / "custom_output", options)
+                self.assertEqual(custom["test_protocol"]["loops"], 2)
+                self.assertEqual(custom["config"]["eval_loops"], 2)
+                self.assertEqual(custom["config"]["max_length"], 256)
+                self.assertEqual(custom["config"]["temperature"], 0.4)
+                self.assertEqual(custom["config"]["max_new_tokens_by_task"]["FOMC"], 17)
                 results = {}
                 for task in runner.TASKS:
                     results[task] = {"samples": 1, "accuracy": 0.5, "rouge-L": 0.5,

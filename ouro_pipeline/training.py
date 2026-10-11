@@ -105,7 +105,7 @@ def gpu_memory_metrics(device):
     }
 
 
-def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curves=None, update_projection=None, autocast_dtype=None, optimizer_step_offset=None):
+def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curves=None, update_projection=None, autocast_dtype=None, optimizer_step_offset=None, regularizer=None):
     print(f"Training {task}: limit={args.train_limit}, epochs={args.epochs}", flush=True)
     set_loop_count(model, args.loops)
     selected = fixed_subset(records, args.train_limit, args.seed)
@@ -132,6 +132,7 @@ def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curv
     model.train()
     optimizer.zero_grad(set_to_none=True)
     losses = []
+    regularization_losses = []
     task_curve = []
     micro_steps = 0
     optimizer_steps = 0
@@ -155,7 +156,14 @@ def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curv
                 loss, _ = final_exit_loss(model, batch, args.loops)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"{task}: non-finite loss at micro-step {micro_steps}")
-            (loss / args.gradient_accumulation).backward()
+            objective = loss
+            if regularizer is not None:
+                penalty = regularizer.regularization_loss()
+                if not torch.isfinite(penalty):
+                    raise FloatingPointError(f"{task}: non-finite regularization at micro-step {micro_steps}")
+                objective = loss + penalty
+                regularization_losses.append(float(penalty.detach()))
+            (objective / args.gradient_accumulation).backward()
             losses.append(loss.item())
             micro_steps += 1
             accumulated += 1
@@ -165,6 +173,8 @@ def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curv
                 for name, parameter in model.named_parameters():
                     if parameter.requires_grad and parameter.grad is not None and not torch.isfinite(parameter.grad).all():
                         raise FloatingPointError(f"{task}: non-finite gradient in {name}")
+                if update_projection is not None and hasattr(update_projection, "before_step"):
+                    update_projection.before_step()
                 optimizer.step()
                 if update_projection is not None:
                     update_projection.after_step()
@@ -215,6 +225,8 @@ def train_task(model, tokenizer, records, args, task, wandb_run=None, wandb_curv
         "first_loss": losses[0],
         "last_loss": losses[-1],
         "mean_loss": sum(losses) / len(losses),
+        **({"mean_regularization_loss": sum(regularization_losses) / len(regularization_losses)}
+           if regularization_losses else {}),
         "lengths": report,
         "prompt_truncation": prompt_truncation(args, task),
         **({"early_stopping": early_stopping_report} if early_stopping_report is not None else {}),
@@ -287,4 +299,3 @@ def continual_aggregates(matrix, forgetting, tasks):
             sum(forgetting_terms) / len(forgetting_terms) if forgetting_terms else None
         ),
     }
-

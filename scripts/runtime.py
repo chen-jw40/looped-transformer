@@ -33,6 +33,10 @@ def container_command(runtime, arguments):
         python = str(REPO_ROOT / ".venv-ouro-gpu/bin/python")
         env["APPTAINERENV_PYTHONPATH"] = str(REPO_ROOT)
         env["APPTAINERENV_HF_MODULES_CACHE"] = str(REPO_ROOT / ".hf_modules")
+        if "--method" in arguments and arguments[arguments.index("--method") + 1] == "osft":
+            # NGC environment overrides can defeat the PyTorch allow_tf32 flag.
+            env["APPTAINERENV_TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "0"
+            env["APPTAINERENV_NVIDIA_TF32_OVERRIDE"] = "0"
     else:
         image = REPO_ROOT / "containers/nvidia-vllm-26.02-py3.sif"
         python = "python3"

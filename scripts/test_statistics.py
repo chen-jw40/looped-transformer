@@ -28,6 +28,17 @@ def run(args):
             if summary["config"]["seed"] != seed or summary["config"]["eval_split"] != "test":
                 raise ValueError(f"Unexpected seed or split: {path}")
             runs.append(summary)
+        # Do not average seeds evaluated with different PBS generation/data settings.
+        protocols = []
+        for summary in runs:
+            protocol = dict(summary["test_protocol"])
+            for key in ("source_run", "source_summary_sha256"):
+                protocol.pop(key, None)
+            protocol["datasets"] = {task: {key: info[key] for key in ("sha256", "samples")}
+                                    for task, info in protocol["datasets"].items()}
+            protocols.append(protocol)
+        if any(protocol != protocols[0] for protocol in protocols[1:]):
+            raise ValueError("Five-seed evaluation protocols differ; use the same PBS settings for every seed")
         tasks = runs[0]["config"]["tasks"]
         rows = []
         for task in [*tasks, "macro_average"]:
@@ -64,4 +75,3 @@ def run(args):
         (root / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         macro = rows[-1]
         print(f"Five-seed test macro: {macro['mean']:.4f} ± {macro['sample_std']:.4f}")
-

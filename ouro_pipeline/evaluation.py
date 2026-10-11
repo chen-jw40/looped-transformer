@@ -21,15 +21,12 @@ def tasks_by_depth(summary, run_dir, checkpoint, stage):
     config = summary["config"]
     tasks = config["tasks"]
     requested = config.get("eval_tasks") or tasks
-    is_lora = (run_dir / "checkpoints" / checkpoint / "adapter_config.json").is_file()
-    seen_only = not is_lora or "depth_schedule" in config or config.get("eval_seen_only", False)
-    selected = [task for task in requested if not seen_only or stage == 0 or task in tasks[:stage]]
+    selected = [task for task in requested if stage == 0 or task in tasks[:stage]]
     existing = summary.get("evaluations", {}).get(checkpoint, {})
     grouped = {}
     for task in selected:
         if task not in existing:
-            depth = (config["depth_schedule"][tasks.index(task)] if "depth_schedule" in config
-                     else config.get("eval_loops", config["loops"]))
+            depth = config.get("eval_loops", config["loops"])
             grouped.setdefault(depth, []).append(task)
     return grouped, selected
 
@@ -39,13 +36,25 @@ def evaluation_root(args):
     raw = (source / "summary.json").read_bytes()
     original = json.loads(raw)
     split = args.split or original["config"]["eval_split"]
+    overrides = {name: getattr(args, name) for name in (
+        "model", "data_root", "eval_loops", "eval_limit", "max_length", "max_new_tokens",
+        "seed", "truncate_long_prompts", "temperature", "max_new_tokens_by_task")
+        if getattr(args, name, None) is not None}
+    if args.tasks is not None:
+        if not set(args.tasks) <= set(original["config"]["tasks"]):
+            raise ValueError("Evaluation tasks must belong to the source training sequence")
+        overrides["eval_tasks"] = args.tasks
+    if "max_new_tokens_by_task" in overrides and args.max_new_tokens is None:
+        overrides["max_new_tokens"] = None
     output = args.output_dir.resolve() if args.output_dir is not None else source
     if output == source:
-        if split != original["config"]["eval_split"]:
-            raise ValueError("Changing split requires a separate --output-dir")
+        if split != original["config"]["eval_split"] or overrides:
+            raise ValueError("Changing split or evaluation settings requires a separate --output-dir")
         return source
     protocol = {"source_run": str(source), "source_summary_sha256": hashlib.sha256(raw).hexdigest(),
                 "split": split, "checkpoint_scope": args.checkpoint_scope}
+    if overrides:
+        protocol["overrides"] = overrides
     if (output / "summary.json").exists():
         if json.loads((output / "summary.json").read_text()).get("evaluation_protocol") != protocol:
             raise ValueError("Existing output has a different source/split/checkpoint protocol")
@@ -61,6 +70,9 @@ def evaluation_root(args):
     summary = {key: deepcopy(original[key]) for key in ["config", "method", "training", "precision"] if key in original}
     summary["config"].update(output_dir=str(output), eval_split=split, eval_limit=None,
                              primary_metrics=PRIMARY_METRICS, wandb_mode="disabled")
+    summary["config"].update(overrides)
+    if "eval_loops" in overrides:
+        summary["config"].pop("depth_schedule", None)
     for key in ["model", "data_root"]:
         summary["config"][key] = str((REPO_ROOT / summary["config"][key]).resolve())
     summary.update(evaluation_protocol=protocol, evaluations={}, stage_status={})

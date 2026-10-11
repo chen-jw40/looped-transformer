@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.evaluation_reporting import log_performance_matrix
+from scripts.evaluation_reporting import log_evaluation_tables
 from ouro_pipeline.training import (
     continual_aggregates, continual_metrics, load_env_file, write_summary,
 )
@@ -52,11 +52,10 @@ def run(args):
             mode=config["wandb_mode"], dir=str(args.run_dir),
         )
         try:
-            log_performance_matrix(run, matrix, args.checkpoint, stage, aggregate)
+            log_evaluation_tables(run, summary)
             summary["wandb_run_id"] = run.id
             status["wandb_reported"] = True
             write_summary(summary, args.run_dir)
         finally:
             run.finish()
     print(f"Completed vLLM evaluation for {args.checkpoint}", flush=True)
-

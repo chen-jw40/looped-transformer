@@ -1,3 +1,8 @@
+from contextlib import nullcontext
+import json
+from unittest.mock import patch
+
+import pytest
 import torch
 from torch import nn
 
@@ -141,9 +146,112 @@ def test_route_switch_still_protects_every_old_task_depth():
         torch.testing.assert_close(weight @ u, before, atol=1e-5, rtol=1e-5)
 
 
-def test_projected_cli_keeps_task_sampling_depths():
+def test_projected_cli_defaults_to_all_depths_and_all_checkpoints():
     from scripts.parameters import parse_args
 
     args = parse_args(["train", "--method", "projected", "--output-dir", "/tmp/projected_full_test", "--tasks", "FOMC", "ScienceQA"])
-    assert args.route_depths == [0, 0]
-    assert not hasattr(args, "history_scope")
+    assert args.basis_depth_mode == "all"
+    assert args.route_depths is None
+    assert args.checkpoint_scope == "all"
+
+
+def test_legacy_task_depths_are_explicit_and_validated():
+    from scripts.parameters import parse_args
+
+    base = ["train", "--method", "projected", "--output-dir", "runs/unused",
+            "--tasks", "FOMC", "ScienceQA", "--loops", "2"]
+    legacy = parse_args([*base, "--basis-depth-mode", "task"])
+    assert legacy.route_depths == [0, 0]
+    explicit = parse_args([*base, "--route-depths", "0", "1"])
+    assert explicit.basis_depth_mode == "task" and explicit.route_depths == [0, 1]
+    for extra in (["--basis-depth-mode", "all", "--route-depths", "0", "1"],
+                  ["--route-depths", "0", "2"], ["--route-depths", "0"]):
+        with pytest.raises(SystemExit):
+            parse_args([*base, *extra])
+
+
+@pytest.mark.parametrize("mode", ["all", "task", "last"])
+def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path, mode):
+    """CPU integration: real training, collector, cumulative bases and AdamW constraint."""
+    from ouro_pipeline import full_training
+    from ouro_pipeline.projected_full import iter_full_linears
+    from scripts.parameters import parse_args
+    from tests.test_early_stopping import Tokenizer
+    from tests.test_osft import tiny_ouro
+
+    model = tiny_ouro()
+    tokenizer = Tokenizer()
+    records = [{"prompt": "Q", "answer": "A"}, {"prompt": "QQ", "answer": "AA"}]
+    for task in ["FOMC", "ScienceQA"]:
+        folder = tmp_path / "data" / task
+        folder.mkdir(parents=True)
+        for split in ["train", "eval", "test"]:
+            (folder / f"{split}.json").write_text(json.dumps(records))
+    output = tmp_path / "run"
+    args = parse_args(["train", "--method", "projected", "--output-dir", str(output),
+                       "--data-root", str(tmp_path / "data"), "--tasks", "FOMC", "ScienceQA",
+                       "--basis-depth-mode", mode, "--loops", "4", "--no-early-stopping",
+                       "--train-limit", "2", "--stat-samples", "2", "--gradient-accumulation", "1",
+                       "--stat-vectors-per-layer", "3", "--stat-vectors-per-call", "2",
+                       "--basis-max-rank", "2", "--basis-residual-tolerance", "0"])
+    cpu_fork_rng = torch.random.fork_rng
+    with patch.object(full_training, "load_ouro", return_value=model), \
+         patch.object(full_training, "load_tokenizer", return_value=tokenizer), \
+         patch.object(tokenizer, "save_pretrained", create=True), \
+         patch("torch.cuda.is_available", return_value=True), \
+         patch("torch.cuda.is_bf16_supported", return_value=True), \
+         patch("torch.cuda.current_device", return_value=0), \
+         patch("torch.autocast", side_effect=lambda **kwargs: nullcontext()), \
+         patch("torch.random.fork_rng", side_effect=lambda **kwargs: cpu_fork_rng(devices=[])), \
+         patch("ouro_pipeline.training.move", side_effect=lambda batch, device: batch):
+        full_training.run(args)
+    summary = json.loads((output / "summary.json").read_text())
+    depths = list(range(4)) if mode == "all" else [3] if mode == "last" else [0]
+    expected = {f"{key}@ut{d}" for key, _ in iter_full_linears(model) for d in depths}
+    assert len(expected) == 9 * len(depths)
+    assert summary["training_status"] == "complete"
+    assert summary["projection_protocol"]["basis_depth_mode"] == mode
+    for stage in summary["stages"]:
+        assert stage["basis_source_depths"] == depths
+        assert {u["layer"] for u in stage["basis_updates"]} == expected
+        assert all(u["sampled_vectors"] == 3 for u in stage["basis_updates"])
+        assert all(count == 3 for count in stage["sampled_vectors_by_depth"].values())
+        assert all(u["new_rank"] <= 2 for u in stage["basis_updates"])
+    before, after = [BasisStore.load(stage["basis"]).bases for stage in summary["stages"]]
+    assert set(before) == set(after) == expected
+    for key in before:
+        torch.testing.assert_close(after[key] @ (after[key].T @ before[key]), before[key],
+                                   rtol=1e-5, atol=1e-5)
+    diagnostics = summary["training"][1]["projection_diagnostics"]
+    assert diagnostics["historical_basis_depths"] == depths
+    assert diagnostics["protected_linear_weights"] == 9
+    assert diagnostics["max_WU_history_scaled_error"] < 1e-5
+    assert all(rank <= 2 * len(depths) for rank in diagnostics["history_union_ranks"].values())
+
+
+def test_last_depth_mode_rejects_task_routes():
+    from scripts.parameters import parse_args
+    with pytest.raises(SystemExit):
+        parse_args(["train", "--method", "projected", "--output-dir", "runs/unused",
+                    "--tasks", "FOMC", "--basis-depth-mode", "last", "--route-depths", "0"])
+
+
+def test_collect_history_rejects_missing_depth_and_removes_hooks():
+    from ouro_pipeline.full_training import collect_history
+    from scripts.parameters import parse_args
+    from tests.test_early_stopping import Tokenizer
+    from tests.test_osft import tiny_ouro
+
+    model = tiny_ouro()
+    args = parse_args(["train", "--method", "projected", "--output-dir", "runs/unused"])
+    tensors = FullDepthActivationCollector.tensors
+
+    def omit_one_depth(collector):
+        return {key: value for key, value in tensors(collector).items() if not key.endswith("@ut2")}
+
+    with patch("torch.autocast", side_effect=lambda **kwargs: nullcontext()), \
+         patch("ouro_pipeline.training.move", side_effect=lambda batch, device: batch), \
+         patch.object(FullDepthActivationCollector, "tensors", omit_one_depth):
+        with pytest.raises(RuntimeError, match="missing history activations.*@ut2"):
+            collect_history(model, Tokenizer(), [{"prompt": "Q", "answer": "A"}], args, "FOMC", None)
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m in model.modules())

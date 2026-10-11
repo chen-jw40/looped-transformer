@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 
 
-from scripts.parameters import REPO_ROOT, TASKS, MAX_NEW_TOKENS, TEST_SOURCES, PRIMARY_METRICS, FINAL_CHECKPOINT, TEST_LOOPS, TEST_MAX_LENGTH, TEST_TEMPERATURE
+from scripts.parameters import (REPO_ROOT, TASKS, TEST_SOURCES, PRIMARY_METRICS,
+                                FINAL_CHECKPOINT, TEST_LOOPS, TEST_MAX_LENGTH,
+                                generation_limits, parse_args)
 from scripts.runtime import run_in_container
 
 
@@ -18,8 +20,9 @@ def save(summary, output):
     os.replace(temporary, output / "summary.json")
 
 
-def prepare(seed, output_root):
-    source = REPO_ROOT / TEST_SOURCES[seed]
+def prepare(seed, output_root, options=None):
+    options = options or parse_args(["test-seeds", "--seed", str(seed)])
+    source = (REPO_ROOT / (options.source_run or TEST_SOURCES[seed])).resolve()
     raw = (source / "summary.json").read_bytes()
     training = json.loads(raw)
     config = training["config"]
@@ -32,7 +35,11 @@ def prepare(seed, output_root):
     for filename in ["config.json", "modeling_ouro.py", *shards]:
         if not (checkpoint / filename).is_file():
             raise FileNotFoundError(checkpoint / filename)
-    data_root = (REPO_ROOT / config["data_root"]).resolve()
+    data_root = (REPO_ROOT / (options.data_root or config["data_root"])).resolve()
+    model = str((REPO_ROOT / (options.model or config["model"])).resolve())
+    token_caps = generation_limits(vars(options))
+    if options.max_new_tokens is not None:
+        token_caps = {task: options.max_new_tokens for task in TASKS}
     datasets = {}
     for task in TASKS:
         path = data_root / task / "test.json"
@@ -42,9 +49,14 @@ def prepare(seed, output_root):
     output = output_root.resolve() / f"seed{seed}"
     protocol = {"source_run": str(source), "source_summary_sha256": hashlib.sha256(raw).hexdigest(),
                 "split": "test", "checkpoint": FINAL_CHECKPOINT, "tasks": TASKS,
-                "loops": TEST_LOOPS, "max_length": TEST_MAX_LENGTH, "temperature": TEST_TEMPERATURE,
-                "max_new_tokens_by_task": MAX_NEW_TOKENS, "eval_limit": None,
+                "loops": options.loop_depth, "max_length": options.max_length, "temperature": options.temperature,
+                "max_new_tokens_by_task": token_caps, "eval_limit": None,
                 "datasets": datasets}
+    # Keep the original default protocol resumable for already submitted jobs.
+    if model != str((REPO_ROOT / config["model"]).resolve()):
+        protocol["tokenizer_model"] = model
+    if not options.truncate_long_prompts:
+        protocol["truncate_long_prompts"] = False
     if (output / "summary.json").exists():
         summary = json.loads((output / "summary.json").read_text())
         if summary.get("test_protocol") != protocol:
@@ -57,9 +69,11 @@ def prepare(seed, output_root):
     (output / "checkpoints" / FINAL_CHECKPOINT).symlink_to(checkpoint, target_is_directory=True)
     summary = {
         "config": {**config, "output_dir": str(output), "data_root": str(data_root),
-                   "model": str((REPO_ROOT / config["model"]).resolve()),
+                   "model": model, "eval_loops": options.loop_depth,
+                   "max_length": options.max_length, "temperature": options.temperature,
                    "eval_tasks": TASKS, "eval_split": "test", "eval_limit": None,
-                   "max_new_tokens": None, "wandb_mode": "disabled"},
+                   "max_new_tokens": None, "max_new_tokens_by_task": token_caps,
+                   "truncate_long_prompts": options.truncate_long_prompts, "wandb_mode": "disabled"},
         "method": training["method"], "test_protocol": protocol,
         "training": training["training"], "evaluations": {},
         "stage_status": {FINAL_CHECKPOINT: {"evaluation": "pending"}},
@@ -104,7 +118,7 @@ def finalize(output):
 
 
 def run(args):
-    output, summary = prepare(args.seed, args.output_root)
+    output, summary = prepare(args.seed, args.output_root, args)
     print(json.dumps(summary["test_protocol"], ensure_ascii=False, indent=2), flush=True)
     if args.prepare_only:
         return
@@ -112,8 +126,7 @@ def run(args):
     missing = [task for task in TASKS if task not in existing]
     if missing:
         run_in_container("vllm", ["worker", "--run-dir", str(output),
-                        "--checkpoint", FINAL_CHECKPOINT, "--loop-depth", str(TEST_LOOPS), "--tasks", *missing,
+                        "--checkpoint", FINAL_CHECKPOINT, "--loop-depth", str(summary["test_protocol"]["loops"]), "--tasks", *missing,
                         "--batch-size", str(args.batch_size),
                         "--gpu-memory-utilization", str(args.gpu_memory_utilization)])
     finalize(output)
-

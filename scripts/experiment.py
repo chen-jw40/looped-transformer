@@ -30,12 +30,7 @@ def main(argv=None):
                                 "--batch-size", str(args.batch_size),
                                 "--gpu-memory-utilization", str(args.gpu_memory_utilization)]))
             return
-        if args.method in {"full", "projected"}:
-            from ouro_pipeline.full_training import run
-        elif args.method == "lora":
-            from ouro_pipeline.lora_training import run
-        else:
-            from ouro_pipeline.grouped_training import run
+        from ouro_pipeline.full_training import run
         run(args)
     elif args.command in {"worker", "base", "report"}:
         runtime = "training" if args.command == "report" else "vllm"
@@ -60,6 +55,9 @@ def main(argv=None):
             summarize(parse_args(["summarize", "--output-root", str(args.output_root), "--if-ready"]))
     elif args.command == "summarize":
         from scripts.test_statistics import run
+        run(args)
+    elif args.command == "summarize-study":
+        from scripts.study_statistics import run
         run(args)
     elif args.command in {"recompute", "validate"}:
         needs_gpu = args.command == "validate" and args.kind in {"model", "gpu"}

@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from ouro_pipeline.projected_lora import project_activations
+from ouro_pipeline.projection_utils import project_activations
 from ouro_pipeline.subspace import update_basis
 
 
@@ -14,10 +14,6 @@ class LoopDepthMathTests(unittest.TestCase):
         u, _ = torch.linalg.qr(torch.randn(6, 2))
         e = torch.randn(4, 6) @ (torch.eye(6) - u @ u.T)
         self.assertLess(float((e @ u).abs().max()), 1e-5)
-
-    def test_02_projected_rank(self):
-        a, b = torch.randn(2, 6), torch.randn(4, 2)
-        self.assertLessEqual(int(torch.linalg.matrix_rank(b @ a)), 2)
 
     def test_03_invertible_nullity(self):
         w = torch.randn(5, 5) + 3 * torch.eye(5)

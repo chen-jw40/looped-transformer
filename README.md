@@ -1,21 +1,21 @@
 # Ouro 八任务持续学习实验
 
-项目只使用 PBS 和 Python。唯一可执行入口是 `scripts/experiment.py`，所有命令参数、默认值、任务顺序、生成长度和主指标集中在 `scripts/parameters.py`。核心训练、推理和投影实现位于 `ouro_pipeline/`，辅助代码位于 `scripts/`；PBS 只申请资源并调用统一入口。
+项目只使用 PBS 和 Python。每个 PBS 都有完整的 Python `CONFIG` 配置区，提交实验时直接在对应 PBS 修改参数。唯一命令入口是 `scripts/experiment.py`，参数解析和校验集中在 `scripts/parameters.py`；其中的默认值用于兼容直接 CLI 调用。核心训练、推理和投影实现位于 `ouro_pipeline/`，辅助代码位于 `scripts/`。
 
 ## 训练方法
 
 | `--method` | 方法 | 默认学习率 |
 |---|---|---:|
 | `full` | 无约束全参数微调 | 1e-5 |
-| `projected` | 全参数 task-depth 历史激活投影 | 1e-5 |
-| `lora` | 同一个共享 LoRA 连续训练 | 1e-4 |
-| `grouped` | 按深度配置的共享 LoRA，可选历史投影 | 1e-4 |
+| `projected` | 全参数深度历史激活投影；每任务更新所有深度基 | 1e-5 |
+| `osft` | 按任务阶段预算的权重 SVD 正交子空间微调 | 1e-5 |
+| `olora` | 每任务新增 q/v LoRA，冻结历史 adapter，并惩罚输入侧子空间重叠 | 1e-5 |
 
 默认任务顺序：FOMC → ScienceQA → NumGLUE-cm → NumGLUE-ds → C-STANCE → MeetingBank → Py150 → 20Minuten。默认每任务 5000 个训练样本、1 epoch、K=4、micro batch=1、gradient accumulation=16、max_length=4096。方法、任务、样本数和训练超参数均可从统一 CLI 覆盖。
 
 默认训练时使用当前任务的 `eval.json` 做低频 early stopping：固定 seed=42 选择最多 128 个验证样本，按答案 token 的交叉熵选择权重。至少每 150 个 optimizer steps 检查一次，每任务最多 6 次，并包含最终更新；连续 2 次无至少 0.001 的改善时停止，恢复所选最佳权重，再进入下一个任务。5000 样本、1 epoch、accumulation=16 时最多在第 150、300、313 个更新检查，共 3 次。验证不做文本生成，不使用 test。`--epochs` 是每任务最大训练轮数，early stopping 不会额外增加轮数。`--no-early-stopping` 可关闭。
 
-训练完成后默认仅在最终 checkpoint 上评估完整 `test.json` 的八个任务。`--checkpoint-scope all` 可评估全部阶段，以计算 BWT 和遗忘；仅测试最终 checkpoint 时无法估计这些指标。`--train-only` 只训练。
+训练完成后 `full` 默认仅在最终 checkpoint 上评估完整 `test.json` 的八个任务；`projected/osft/olora` 默认评估全部阶段已学任务，以计算初学得分、BWT 和遗忘。`--checkpoint-scope all` 可为 Full 启用同样评估，`--checkpoint-scope final` 可仅测最终 checkpoint，但无法估计遗忘。`--train-only` 只训练。
 
 查看完整参数以及运行前的解析结果：
 
@@ -31,7 +31,7 @@ python3 scripts/experiment.py evaluate --help
 
 | 文件 | 用途 | `qsub -v` 参数 |
 |---|---|---|
-| `pbs/train.pbs` | 四种方法训练，再测试 | `RUN_DIR`，可选 `METHOD`、`SEED` |
+| `pbs/train.pbs` | 四种方法训练，再测试；默认全深度 Projected | `RUN_DIR`，可选 `METHOD`、`SEED` |
 | `pbs/evaluate.pbs` | 已有 checkpoint 的独立评估 | `RUN_DIR`、`EVAL_DIR`，可选 `SPLIT`、`CHECKPOINT_SCOPE` |
 | `pbs/test_seeds.pbs` | 已有直接微调 seed42–46 的最终 test | `TEST_SEED` |
 | `pbs/base.pbs` | 未训练模型的八任务基线 | `RUN_DIR` |
@@ -42,14 +42,24 @@ python3 scripts/experiment.py evaluate --help
 ```bash
 qsub -v METHOD=full,SEED=42,RUN_DIR=runs/new_full_seed42 pbs/train.pbs
 qsub -v METHOD=projected,SEED=42,RUN_DIR=runs/new_projected_seed42 pbs/train.pbs
-qsub -v METHOD=lora,SEED=42,RUN_DIR=runs/new_lora_seed42 pbs/train.pbs
-qsub -v METHOD=grouped,SEED=42,RUN_DIR=runs/new_grouped_seed42 pbs/train.pbs
+qsub -v METHOD=osft,SEED=42,RUN_DIR=runs/new_osft_seed42 pbs/train.pbs
+qsub -v METHOD=olora,SEED=42,RUN_DIR=runs/new_olora_seed42 pbs/train.pbs
 
 qsub -v RUN_DIR=runs/new_full_seed42,EVAL_DIR=runs/new_full_seed42_test,SPLIT=test pbs/evaluate.pbs
 qsub -v TEST_SEED=42 pbs/test_seeds.pbs
 ```
 
-PBS 中只有少量作业身份参数；修改其他超参数可直接在其 Python 调用中添加 CLI 参数，所有选项仍由同一个参数注册表定义。GPU 主机上也可直接使用 Python：
+所有可调选项均已列在对应 PBS 的 `CONFIG` 中：训练文件包含学习率、epoch、batch、early stopping、投影、W&B 和训练后评测；评测文件包含模型/数据路径、任务、循环次数、上下文、生成长度、temperature 和显存设置。测试/检查作业不训练，因此不添加无效的学习率等选项。训练配置里 `None` 表示未指定可选参数，评测配置中的继承行为有逐项注释。五次测试的历史 source 路径也列在 `pbs/test_seeds.pbs` 中。
+
+`scripts/pbs_launch.py` 将配置转换成统一 CLI 参数；布尔值、列表和逐任务生成上限无需手动拼接命令。资源申请仍在文件顶部的 `#PBS` 行修改。提交前可以在登录节点检查配置，以下命令不会提交作业或启动容器：
+
+```bash
+PBS_DRY_RUN=1 bash pbs/train.pbs
+PBS_DRY_RUN=1 METHOD=full bash pbs/train.pbs
+PBS_DRY_RUN=1 TEST_SEED=43 bash pbs/test_seeds.pbs
+```
+
+也可以把 PBS 中的 `dry_run` 改为 `True`。已经提交的作业使用提交时的 PBS 内容；修改文件只影响后续提交。GPU 主机上也可直接使用 Python：
 
 ```bash
 python3 scripts/experiment.py train --method full --output-dir runs/new_full --epochs 3
@@ -61,7 +71,7 @@ Python 自动启动固定的 PyTorch/vLLM Apptainer 容器。训练进程退出�
 
 ## 已有五次直接微调的 test
 
-历史 source 路径登记在 `TEST_SOURCES`。只读取已训练的 `08_after_20Minuten`，不重新训练，不追溯执行 early stopping。每个 seed 只评估一次完整八任务 test，输出到 `runs/20261005_direct_finetune_k4_5seeds_test/seedXX/`。checkpoint 使用指向原权重的链接，不复制大模型。已有验证预测和汇总不会被替换。
+历史 source 路径列在 `pbs/test_seeds.pbs` 的 `SOURCES` 中，CLI 默认值仍登记在 `TEST_SOURCES`。只读取已训练的 `08_after_20Minuten`，不重新训练，不追溯执行 early stopping。每个 seed 只评估一次完整八任务 test，输出到 `runs/20261005_direct_finetune_k4_5seeds_test/seedXX/`。checkpoint 使用指向原权重的链接，不复制大模型。修改测试设置时使用新的输出根目录；自动汇总会校验五次评测协议和数据哈希一致。
 
 ```bash
 python3 scripts/experiment.py test-seeds --seed 42 --prepare-only
@@ -76,7 +86,9 @@ qsub -v TEST_SEED=46 pbs/test_seeds.pbs
 
 ## 评估设置
 
-完整 test、不抽样，temperature=0，默认 batch=64、GPU memory utilization=0.85。每个任务的生成上限在 `MAX_NEW_TOKENS` 中统一管理：FOMC/C-STANCE=8，ScienceQA/MeetingBank=1024，NumGLUE-cm/ds=32，Py150=256，20Minuten=512。
+启用 W&B 时，eval 只上报表格：accuracy、ROUGE-L、Py150 similarity、SARI 各有独立的得分矩阵，以及相对初学分数和历史最好分数的遗忘矩阵。矩阵以 checkpoint 为行、任务为列，附带 split、seed、完成状态和样本数；每个 checkpoint 评估完成后更新同名表格。得分统一为 0–100，遗忘为该尺度上的分差；相对初学分数的遗忘为负表示提升。综合得分、BWT、平均遗忘分别保存为独立表格，不上报 eval 标量曲线。缺失评估或初学 checkpoint 的格子留空；仅测试最终 checkpoint 时遗忘与 BWT 留空。原始尺度的结果仍保留在本地 `summary.json` 中。
+
+完整 test、不抽样，temperature=0，默认 batch=64、GPU memory utilization=0.85。每个任务的生成上限在对应 PBS 的 `max_new_tokens_by_task` 中显式设置：FOMC/C-STANCE=8，ScienceQA/MeetingBank=1024，NumGLUE-cm/ds=32，Py150=256，20Minuten=512。设置整数 `max_new_tokens` 可覆盖逐任务上限。CLI 对应 `--max-new-tokens-by-task FOMC=8 ScienceQA=1024 ...`。
 
 分类及数值任务使用 accuracy，MeetingBank 使用 ROUGE-L，Py150 使用 fuzzy similarity，20Minuten 使用 SARI，同时保留 BLEU/ROUGE 等辅助指标。宏平均先统一为 0–100 分，五次运行使用样本标准差（ddof=1）。历史汇总若没有声明 `primary_metrics`，其原有 ROUGE-L 主指标口径仍可读取。
 
@@ -86,9 +98,41 @@ qsub -v TEST_SEED=46 pbs/test_seeds.pbs
 
 ## 投影与模型协议
 
-全参数训练使用 FP32 参数和 AdamW 状态、BF16 autocast、gradient checkpointing。K=4 时物理运行四次共享层，并以最后一次输出计算答案 loss。全参数投影默认对所有 linear 的更新施加历史子空间约束，route depths 默认 `0 0 1 1 2 2 3 3`；`--projection-scope o-proj` 可只保护注意力输出投影。历史基由 rank-revealing SVD 合并，默认每深度最大 rank=128。
+O-LoRA 复现使用 [原作者发布代码](https://github.com/cmnfriend/O-LoRA/tree/07117e1fc4a5f5ad9308a815a42cee8f46502dc8) 的算法版本。冻结原始权重和历史 adapter，每任务新增 rank=8、alpha=32、dropout=0.1 的 q/v adapter；历史因子沿 rank 维拼接，所有 Ouro 循环共用物理层 adapter。发布代码的正交项是输入侧 `sum(abs(A_old @ A_new.T))`，权重 0.5；可选范数项是当前 A/B 的 Frobenius 范数之和，默认权重 0。它与论文记号中的输出侧 A 和平方惩罚有差异，summary 明确记录实现版本。普通 LoRA 的权重增量为 `(alpha/rank) * B @ A`。
 
-这些是局部 `W U`/LoRA 更新约束，不能保证整个模型的旧任务输出不变；embedding 和 norm 等未投影参数仍可改变。每个阶段保留投影诊断、basis 和 checkpoint。
+本地独立实现位于 `ouro_pipeline/olora.py`，无需 PEFT。答案 token CE 和正交项一起按 accumulation 缩放；early stopping 仅使用 eval CE。每任务恢复最佳 A/B，再保存累积 adapter 因子与已合并的普通 dense Ouro checkpoint；后续训练继续使用冻结的原始权重和历史因子，推理无需 task ID。默认评估所有阶段完整 test，计算 BWT 和遗忘。学习率 1e-5、有效 batch=16、K=4、TRACE 和 early stopping 沿用本项目，而原作者 LLaMA 脚本使用首任务 1e-3、后续 1e-4，故这是 Ouro setting 中的算法复现。可通过 PBS 中的 `olora_*` 参数修改 rank、alpha、dropout 和两个损失系数。
+
+对比统计支持 `python3 scripts/experiment.py summarize-study --output-root runs/<study> --methods full olora`；每个方法的 seed42–46 必须完成所有阶段 test，数据哈希、样本数和公共训练/评估配置必须一致。统计保存 0–100 得分、BWT、平均最终遗忘、样本标准差（ddof=1）和来源。
+
+OSFT 复现采用《Sculpting Subspaces》ICLR 2026 附录 A.10 的任务阶段预算方案：第 i 个任务保护前 (i-1)/T 比例的奇异方向。八任务比例为 0、1/8、…、7/8；只运行两个任务的 smoke test 则为 0、1/2。比例对应奇异方向数量，并非参数元素比例。该实验是在 Ouro setting 中复现方法，模型和 batch/weight decay/early stopping 与论文原始实验不同。
+
+`ouro_pipeline/osft.py` 对物理层的 q/k/v/o_proj 和 gate/up/down_proj 做 FP32 SVD（CUDA 使用 gesvd），冻结高奇异值因子并训练剩余 U/S/V 因子。共享循环只使用一套因子，不读取 route_depths 或历史激活 basis。AdamW 前投影梯度、后投影参数，参考 mini_trainer commit `fd5b552177bde9a551d30e73660d6a96205c97c0` 的约束方式；采用 FP32 dense 重建 forward 以保留现有 BF16 linear、K=4 最后出口 loss。TF32 在 OSFT 的 FP32 运算中关闭，不升级当前依赖。
+
+每任务先恢复 eval early stopping 选中的因子，再导出普通 dense Ouro checkpoint，下一任务重新 SVD 并重置 optimizer。embedding、lm_head、norm 和 early_exit_gate 不做 SVD，保留原有训练行为（最后出口 loss 不使用 gate logits）。summary 保存实际秩、重建误差、最终正交残差、训练参数量、耗时、显存、数据来源及哈希。OSFT 不保证旧任务输出不变。默认评估所有阶段已学任务和最终八任务的完整 test，以计算 BWT；`full` 匹配基线也需 `checkpoint_scope=all` 并使用相同 early stopping。
+
+五 seeds study 的目录为 `runs/<study>/full/seed42` 至 seed46 和 `runs/<study>/osft/seed42` 至 seed46。提交时设置 `OSFT_STUDY_ROOT=runs/<study>`，最后完成的作业自动生成 scores.csv、statistics.json 和 summary.md；也可手动运行：
+
+```bash
+python3 scripts/experiment.py summarize-study --output-root runs/your_osft_study
+```
+
+汇总要求两种方法均完成所有阶段完整 test、配置/样本数/数据哈希匹配。混合指标统一到 0–100，标准差使用 ddof=1，并报告最终宏平均、初学宏平均和 BWT。来源路径和完成状态保留在 statistics.json 中；输出不进入 result/。
+
+全参数训练使用 FP32 参数和 AdamW 状态、BF16 autocast、gradient checkpointing。K=4 时物理运行四次共享层，并以最后一次输出计算答案 loss。Projected 默认 `--basis-depth-mode all`：每个任务恢复最佳权重后，用同一批最多 64 个训练样本进行 K 次循环的一次完整前向采集流程，更新每个物理线性模块在全部深度的历史基；不再把任务分配到某个深度。每组基跨任务累积，保留已有方向，仅追加激活残差的重要方向。
+
+采样及基存储均复用 `FullDepthActivationCollector` 和 `BasisStore`。`stat_vectors_per_layer=256` 表示每模块每深度最多 256 个激活向量，`basis_max_rank=128` 表示每模块每深度的累计 rank 上限。K=4 时每模块最多采集 1024 个向量，合并 rank 最高为 `min(512, input_dim)`；这些不是匹配单基 rank=128 的预算。达到上限后不替换旧基，未覆盖的残差及饱和状态记录在 `basis_updates`。
+
+训练下一任务时，沿用 `HistoricalFullWeightProjection` 将同一模块各深度的基用 rank-revealing SVD 合并，AdamW 后恢复 `W U = W_task_entry U`，所有循环共用受约束的权重。默认覆盖 Attention q/k/v/o、MLP gate/up/down 及 lm_head/early_exit_gate；`--projection-scope o-proj` 可仅保护注意力输出。推理仍固定 K 次循环，不使用任务对应的退出深度。summary 记录 `projection_protocol`、各阶段 `basis_source_depths`、每深度采样量/基更新和训练时实际 `history_union_ranks`。
+
+复现旧的单任务指定深度模式可设置 `--basis-depth-mode task --route-depths 0 0 1 1 2 2 3 3`。仅传 `--route-depths` 的旧 CLI 也会选择 task 模式；显式 all 模式与 route_depths 同时使用会报错。PBS 复现旧模式时须把 `basis_depth_mode` 改为 `task` 并填写对应列表。新方案使用独立运行目录；历史 summary 和 basis 文件不迁移。
+
+深度消融支持 `--basis-depth-mode last`（仅最后一次循环采集，每模块一组累计基）。它保持训练、推理 K 不变，使用相同的 AdamW 后投影。`--route-depths` 仅 task 模式接受。
+
+检验深度来源时，last 保持 `basis_max_rank=128`、`stat_samples=64`、`stat_vectors_per_call=4`、`stat_vectors_per_layer=256`，使用 `pbs/train_last128.pbs` 在独立目录从原始模型重新训练。更直接的深度来源对照是固定第 1/2/3/4 次循环分别构基：task 模式的八个 route_depths 全设为同一深度索引 0/1/2/3，其他参数一致。all 的四组各 128，合并仍可能达到 512，因此 all 与 last128 的差异还包含覆盖深度数和实际约束秩，不能单独证明循环深度来源的影响。
+
+历史 `runs/20261009_projected_depth_ablations/last` 使用 rank 上限 512、16 vectors/call、1024 vectors/layer，是总容量上限对齐的对照，不与新 last128 合并统计，也不把历史 summary 改写为 128。短序列及基饱和会影响实际采样数和约束秩，分析需结合 `sampled_vectors_by_depth`、`basis_updates`、`history_union_ranks`。
+
+这些是局部 `W U` 更新约束，不能保证整个模型的旧任务输出不变；embedding 和 norm 等未投影参数仍可改变。每个阶段保留投影诊断、basis 和 checkpoint。
 
 ## 环境与输入
 

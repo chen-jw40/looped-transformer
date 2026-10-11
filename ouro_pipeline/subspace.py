@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from ouro_pipeline.projected_full import iter_full_linears
-from ouro_pipeline.projected_lora import canonical_o_proj_name, depth_basis_key
+from ouro_pipeline.projection_utils import depth_basis_key
 
 
 @dataclass
@@ -20,113 +20,6 @@ class BasisUpdate:
     relative_residual_after_update: float
     saturated: bool
     sampled_vectors: int
-
-
-class ActivationCollector:
-    """Bounded CPU collection of physical o_proj inputs across all loop calls."""
-
-    def __init__(self, model, max_vectors_per_layer: int = 1024, vectors_per_call: int = 8):
-        if max_vectors_per_layer <= 0 or vectors_per_call <= 0:
-            raise ValueError("Activation sampling limits must be positive")
-        self.max_vectors = max_vectors_per_layer
-        self.vectors_per_call = vectors_per_call
-        self.chunks: dict[str, list[torch.Tensor]] = {}
-        self.counts: dict[str, int] = {}
-        self.handles = []
-        for name, module in model.named_modules():
-            if not name.endswith("self_attn.o_proj"):
-                continue
-            key = canonical_o_proj_name(name)
-            if key in self.chunks:
-                continue
-            self.chunks[key] = []
-            self.counts[key] = 0
-
-            def pre_hook(_module, args, layer_key=key):
-                self._record(layer_key, args[0])
-
-            self.handles.append(module.register_forward_pre_hook(pre_hook))
-        if not self.handles:
-            raise RuntimeError("No physical o_proj layers found for activation collection")
-
-    def _record(self, key: str, value: torch.Tensor):
-        remaining = self.max_vectors - self.counts[key]
-        if remaining <= 0:
-            return
-        rows = value.detach().reshape(-1, value.shape[-1])
-        take = min(remaining, self.vectors_per_call, rows.shape[0])
-        if take <= 0:
-            return
-        if take == rows.shape[0]:
-            selected = rows
-        else:
-            indices = torch.linspace(0, rows.shape[0] - 1, take, device=rows.device).long()
-            selected = rows.index_select(0, indices)
-        self.chunks[key].append(selected.float().cpu())
-        self.counts[key] += take
-
-    def tensors(self) -> dict[str, torch.Tensor]:
-        return {
-            key: torch.cat(parts, dim=0) if parts else torch.empty(0)
-            for key, parts in self.chunks.items()
-        }
-
-    def close(self):
-        for handle in self.handles:
-            handle.remove()
-        self.handles.clear()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-
-
-class DepthActivationCollector:
-    """Collect physical o_proj inputs separately for every recurrent step."""
-
-    def __init__(self, model, max_vectors_per_layer=1024, vectors_per_call=8):
-        self.max_vectors = max_vectors_per_layer
-        self.vectors_per_call = vectors_per_call
-        self.chunks, self.counts, self.current_depth, self.handles = {}, {}, {}, []
-        modules = dict(model.named_modules())
-        projections = [(canonical_o_proj_name(name), module) for name, module in modules.items() if name.endswith("self_attn.o_proj")]
-        seen = set()
-        for layer, projection in projections:
-            if layer in seen:
-                continue
-            seen.add(layer)
-            index = int(layer.split(".")[1])
-            candidates = [(name, module) for name, module in modules.items() if name.endswith(f"model.layers.{index}") or name.endswith(f"layers.{index}")]
-            decoder = min(candidates, key=lambda item: len(item[0]))[1]
-            def mark(_module, _args, kwargs, layer_key=layer):
-                self.current_depth[layer_key] = int(kwargs["current_ut"])
-            def record(_module, args, layer_key=layer):
-                depth = self.current_depth[layer_key]
-                key = depth_basis_key(layer_key, depth)
-                self.chunks.setdefault(key, []); self.counts.setdefault(key, 0)
-                remaining = self.max_vectors - self.counts[key]
-                rows = args[0].detach().reshape(-1, args[0].shape[-1])
-                take = min(max(remaining, 0), self.vectors_per_call, rows.shape[0])
-                if take:
-                    indices = torch.linspace(0, rows.shape[0] - 1, take, device=rows.device).long()
-                    self.chunks[key].append(rows.index_select(0, indices).float().cpu())
-                    self.counts[key] += take
-            self.handles.append(decoder.register_forward_pre_hook(mark, with_kwargs=True))
-            self.handles.append(projection.register_forward_pre_hook(record))
-        if not seen:
-            raise RuntimeError("No physical o_proj layers found")
-
-    def tensors(self):
-        return {key: torch.cat(parts) for key, parts in self.chunks.items() if parts}
-
-    def close(self):
-        for handle in self.handles: handle.remove()
-        self.handles.clear()
-
-    def __enter__(self): return self
-    def __exit__(self, *_): self.close()
 
 
 class FullDepthActivationCollector:

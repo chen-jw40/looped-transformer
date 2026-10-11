@@ -14,8 +14,8 @@ from scripts.experiment import main
 
 
 class ExperimentEntryTests(unittest.TestCase):
-    def test_all_four_methods_share_eight_tasks_and_early_stopping(self):
-        for method in ["full", "projected", "lora", "grouped"]:
+    def test_all_methods_share_eight_tasks_and_early_stopping(self):
+        for method in ["full", "projected", "osft"]:
             args = parse_args(["train", "--method", method, "--output-dir", "runs/new"])
             self.assertEqual(args.tasks, TASKS)
             self.assertEqual(args.eval_split, "test")
@@ -23,14 +23,29 @@ class ExperimentEntryTests(unittest.TestCase):
             self.assertEqual(args.early_stopping_max_evals, 6)
             config = training_config(args)
             self.assertEqual(config["primary_metrics"]["20Minuten"], "sari")
-            self.assertEqual("depth_schedule" in config, method == "grouped")
+            self.assertNotIn("depth_schedule", config)
+
+    def test_removed_lora_methods_are_rejected_before_execution(self):
+        for method in ["lora", "grouped"]:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(["train", "--method", method, "--output-dir", "runs/unused"])
+
+    def test_full_saved_protocol_does_not_gain_projected_depth_settings(self):
+        args = parse_args(["train", "--method", "full", "--output-dir", "runs/unused"])
+        config = training_config(args)
+        self.assertNotIn("basis_depth_mode", config)
+        self.assertEqual(config["route_depths"], [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual(config["checkpoint_scope"], "final")
 
     def test_dry_run_never_launches_a_container_or_creates_outputs(self):
         with tempfile.TemporaryDirectory() as temp, patch("scripts.experiment.run_in_container") as launch:
             output = Path(temp) / "must_not_exist"
             with contextlib.redirect_stdout(io.StringIO()) as buffer:
                 main(["train", "--method", "projected", "--output-dir", str(output), "--dry-run"])
-            self.assertEqual(json.loads(buffer.getvalue())["route_depths"], [0, 0, 1, 1, 2, 2, 3, 3])
+            config = json.loads(buffer.getvalue())
+            self.assertEqual(config["basis_depth_mode"], "all")
+            self.assertIsNone(config["route_depths"])
+            self.assertEqual(config["checkpoint_scope"], "all")
             launch.assert_not_called()
             self.assertFalse(output.exists())
 

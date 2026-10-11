@@ -28,13 +28,33 @@ def inference_options(parser):
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
 
 
+def generation_options(parser, *, inherit=False):
+    parser.add_argument("--temperature", type=float, default=None if inherit else 0.0)
+    parser.add_argument("--max-new-tokens-by-task", nargs="+", metavar="TASK=TOKENS",
+                        help="Per-task generation caps; --max-new-tokens overrides these")
+
+
+def generation_limits(config):
+    return {**MAX_NEW_TOKENS, **(config.get("max_new_tokens_by_task") or {})}
+
+
 def training_config(args):
     config = {key: value for key, value in vars(args).items()
-              if key not in {"command", "dry_run", "train_only"}}
+              if key not in {"command", "dry_run", "train_only", "resume"}}
     config["output_dir"] = str(args.output_dir)
     config["primary_metrics"] = PRIMARY_METRICS
-    if args.method != "grouped":
-        config.pop("depth_schedule", None)
+    if args.method == "full":
+        # Do not change the saved protocol for task-boundary recovery of full runs.
+        config.pop("basis_depth_mode", None)
+    if args.method in {"osft", "olora"}:
+        for key in ("basis_depth_mode", "route_depths", "projection", "projection_scope", "stat_samples",
+                    "stat_vectors_per_call", "stat_vectors_per_layer", "basis_max_rank",
+                    "basis_residual_tolerance"):
+            config.pop(key, None)
+        if args.method == "osft":
+            config["osft_retention_ratios"] = [i / len(args.tasks) for i in range(len(args.tasks))]
+        else:
+            config["olora_target_modules"] = ["q_proj", "v_proj"]
     return config
 
 
@@ -42,8 +62,17 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Unified eight-task Ouro experiments (PBS + Python)")
     sub = parser.add_subparsers(dest="command", required=True)
     train = sub.add_parser("train", help="Train with eval early stopping, then score on test")
-    train.add_argument("--method", choices=("full", "projected", "lora", "grouped"), default="full")
+    train.add_argument("--method", choices=("full", "projected", "osft", "olora"), default="full")
+    train.add_argument("--olora-rank", type=int, default=8)
+    train.add_argument("--olora-alpha", type=float, default=32.0)
+    train.add_argument("--olora-dropout", type=float, default=0.1)
+    train.add_argument("--olora-orthogonality-weight", type=float, default=0.5)
+    train.add_argument("--olora-norm-weight", type=float, default=0.0)
+    train.add_argument("--osft-tolerance", type=float, default=1e-4,
+                       help="Maximum final relative SVD-factor orthogonality residual")
     train.add_argument("--output-dir", type=Path, required=True)
+    train.add_argument("--resume", action="store_true",
+                       help="Continue full training from the last completed task; restart the interrupted task")
     train.add_argument("--model", default=MODEL)
     train.add_argument("--data-root", default=DATA_ROOT)
     train.add_argument("--tasks", nargs="+", choices=TASKS, default=list(TASKS))
@@ -53,7 +82,8 @@ def parse_args(argv=None):
     train.add_argument("--train-limit", type=int, default=5000)
     train.add_argument("--eval-limit", type=int)
     train.add_argument("--eval-split", choices=("eval", "test"), default="test")
-    train.add_argument("--checkpoint-scope", choices=("final", "all"), default="final")
+    train.add_argument("--checkpoint-scope", choices=("final", "all"),
+                       help="Defaults to all for projected/OSFT/O-LoRA, final for full")
     train.add_argument("--learning-rate", type=float)
     train.add_argument("--weight-decay", type=float, default=0.0)
     train.add_argument("--micro-batch-size", type=int, default=1)
@@ -71,34 +101,44 @@ def parse_args(argv=None):
     train.add_argument("--early-stopping-patience", type=int, default=2)
     train.add_argument("--early-stopping-min-delta", type=float, default=0.001)
     train.add_argument("--projection-scope", choices=("all-linear", "o-proj"), default="all-linear")
-    train.add_argument("--projection", choices=("none", "task-depth", "all-depths"), default="task-depth")
-    train.add_argument("--route-depths", type=int, nargs="+")
-    train.add_argument("--depth-schedule", type=int, nargs="+")
+    train.add_argument("--basis-depth-mode", choices=("all", "task", "last"),
+                       help="all: separate depth banks (default); last: final loop only; "
+                            "task: legacy routed history. "
+                            "Explicit --route-depths without a mode selects task for compatibility")
+    train.add_argument("--route-depths", type=int, nargs="+",
+                       help="One history sampling depth per task, only for basis-depth-mode=task")
     train.add_argument("--stat-samples", type=int, default=64)
     train.add_argument("--stat-vectors-per-call", type=int, default=4)
-    train.add_argument("--stat-vectors-per-layer", type=int, default=256)
-    train.add_argument("--basis-max-rank", type=int, default=128)
+    train.add_argument("--stat-vectors-per-layer", type=int, default=256,
+                       help="Maximum activation vectors per physical linear module per depth")
+    train.add_argument("--basis-max-rank", type=int, default=128,
+                       help="Cumulative rank cap per bank: per depth for all/task, per module for last")
     train.add_argument("--basis-residual-tolerance", type=float, default=0.05)
-    train.add_argument("--projection-tolerance", type=float, default=1e-4)
-    train.add_argument("--rank", type=int, default=16)
-    train.add_argument("--alpha", type=int, default=32)
     train.add_argument("--env-file", default=".env")
     train.add_argument("--wandb-project", default="ouro-continual-learning")
     train.add_argument("--wandb-entity")
     train.add_argument("--wandb-run-name")
     train.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="disabled")
     train.add_argument("--train-only", action="store_true")
-    train.add_argument("--resume-stage", type=int)
-    train.add_argument("--resume-checkpoint")
-    train.add_argument("--resume-summary")
     inference_options(train)
+    generation_options(train)
 
     evaluate = sub.add_parser("evaluate", help="Evaluate saved checkpoints; new split uses a separate output")
     evaluate.add_argument("--run-dir", type=Path, required=True)
     evaluate.add_argument("--output-dir", type=Path)
     evaluate.add_argument("--split", choices=("eval", "test"))
     evaluate.add_argument("--checkpoint-scope", choices=("final", "all"), default="final")
+    evaluate.add_argument("--model", help="Tokenizer/base model override; full checkpoint weights stay unchanged")
+    evaluate.add_argument("--data-root")
+    evaluate.add_argument("--tasks", nargs="+", choices=TASKS)
+    evaluate.add_argument("--eval-loops", type=int)
+    evaluate.add_argument("--eval-limit", type=int)
+    evaluate.add_argument("--max-length", type=int)
+    evaluate.add_argument("--max-new-tokens", type=int)
+    evaluate.add_argument("--seed", type=int)
+    evaluate.add_argument("--truncate-long-prompts", action=argparse.BooleanOptionalAction, default=None)
     inference_options(evaluate)
+    generation_options(evaluate, inherit=True)
 
     base = sub.add_parser("base", help="Evaluate an untouched model on all eight tasks")
     base.add_argument("--model", default=MODEL)
@@ -111,16 +151,32 @@ def parse_args(argv=None):
     base.add_argument("--max-length", type=int, default=4096)
     base.add_argument("--max-new-tokens", type=int)
     base.add_argument("--seed", type=int, default=42)
+    base.add_argument("--truncate-long-prompts", action=argparse.BooleanOptionalAction, default=True)
     inference_options(base)
+    generation_options(base)
 
     test = sub.add_parser("test-seeds", help="Test the five existing direct fine-tuning runs")
     test.add_argument("--seed", type=int, choices=range(42, 47), required=True)
     test.add_argument("--output-root", type=Path, default=TEST_OUTPUT)
     test.add_argument("--prepare-only", action="store_true")
+    test.add_argument("--source-run", type=Path, help="Override the historical source directory for this seed")
+    test.add_argument("--model", help="Tokenizer path; defaults to the source run")
+    test.add_argument("--data-root", help="Dataset root; defaults to the source run")
+    test.add_argument("--loop-depth", type=int, default=TEST_LOOPS)
+    test.add_argument("--max-length", type=int, default=TEST_MAX_LENGTH)
+    test.add_argument("--max-new-tokens", type=int)
+    test.add_argument("--truncate-long-prompts", action=argparse.BooleanOptionalAction, default=True)
     inference_options(test)
+    generation_options(test)
     summarize = sub.add_parser("summarize", help="Compute test means and sample standard deviations")
     summarize.add_argument("--output-root", type=Path, default=TEST_OUTPUT)
     summarize.add_argument("--if-ready", action="store_true")
+    study = sub.add_parser("summarize-study", help="Compare matched full/OSFT runs on all-stage full test")
+    study.add_argument("--output-root", type=Path, required=True)
+    study.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
+    study.add_argument("--if-ready", action="store_true")
+    study.add_argument("--methods", nargs="+", choices=("full", "projected", "osft", "olora"),
+                       default=["full", "osft"])
     recompute = sub.add_parser("recompute", help="Rescore saved predictions without inference")
     recompute.add_argument("run_dirs", nargs="+", type=Path)
     validate = sub.add_parser("validate", help="Validate eight-task data or GPU/model execution")
@@ -145,10 +201,15 @@ def parse_args(argv=None):
     for command in sub.choices.values():
         command.add_argument("--dry-run", action="store_true", help="Print resolved settings; no execution or writes")
     args = parser.parse_args(argv)
+    if args.command == "summarize-study" and (len(args.seeds) < 2 or len(set(args.seeds)) != len(args.seeds)):
+        parser.error("Study statistics require at least two distinct seeds")
+    if args.command == "summarize-study" and len(set(args.methods)) != len(args.methods):
+        parser.error("Study methods must be distinct")
     positive = ["loops", "eval_loops", "loop_depth", "train_limit", "eval_limit", "limit", "micro_batch_size",
-                "gradient_accumulation", "epochs", "max_length", "max_new_tokens", "batch_size", "rank", "alpha",
+                "gradient_accumulation", "epochs", "max_length", "max_new_tokens", "batch_size",
                 "stat_samples", "stat_vectors_per_call", "stat_vectors_per_layer", "basis_max_rank",
-                "early_stopping_steps", "early_stopping_max_evals", "early_stopping_samples", "early_stopping_patience"]
+                "early_stopping_steps", "early_stopping_max_evals", "early_stopping_samples", "early_stopping_patience",
+                "olora_rank"]
     for name in positive:
         value = getattr(args, name, None)
         values = value if isinstance(value, list) else [value]
@@ -156,14 +217,34 @@ def parse_args(argv=None):
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if hasattr(args, "gpu_memory_utilization") and not 0 < args.gpu_memory_utilization <= 1:
         parser.error("--gpu-memory-utilization must be in (0,1]")
-    if getattr(args, "max_length", 2) < 2:
+    if getattr(args, "max_length", None) is not None and args.max_length < 2:
         parser.error("--max-length must be at least 2")
+    if getattr(args, "temperature", None) is not None and (not math.isfinite(args.temperature) or args.temperature < 0):
+        parser.error("--temperature must be finite and nonnegative")
+    if getattr(args, "max_new_tokens_by_task", None) is not None:
+        caps = {}
+        for item in args.max_new_tokens_by_task:
+            try:
+                task, value = item.split("=", 1)
+                tokens = int(value)
+            except ValueError:
+                parser.error("--max-new-tokens-by-task requires TASK=positive_integer")
+            if task not in TASKS or task in caps or tokens <= 0:
+                parser.error(f"Invalid or duplicate generation cap: {item}")
+            caps[task] = tokens
+        args.max_new_tokens_by_task = {**MAX_NEW_TOKENS, **caps}
+    if hasattr(args, "tasks") and args.tasks is not None and len(args.tasks) != len(set(args.tasks)):
+        parser.error("Tasks must be distinct")
     if args.command == "train":
+        if args.resume and args.method != "full":
+            parser.error("--resume currently supports only unconstrained full training")
+        args.checkpoint_scope = args.checkpoint_scope or ("all" if args.method in {"projected", "osft", "olora"} else "final")
         args.eval_tasks = args.eval_tasks or list(args.tasks)
         args.eval_loops = args.eval_loops or args.loops
-        args.learning_rate = args.learning_rate if args.learning_rate is not None else (1e-5 if args.method in {"full", "projected"} else 1e-4)
-        args.route_depths = args.route_depths or [ROUTE_DEPTHS[TASKS.index(t)] for t in args.tasks]
-        args.depth_schedule = args.depth_schedule or [args.loops] * len(args.tasks)
+        args.learning_rate = args.learning_rate if args.learning_rate is not None else 1e-5
+        args.basis_depth_mode = args.basis_depth_mode or ("task" if args.route_depths is not None else "all")
+        if (args.basis_depth_mode == "task" or args.method == "full") and args.route_depths is None:
+            args.route_depths = [ROUTE_DEPTHS[TASKS.index(t)] for t in args.tasks]
         args.eval_seen_only = True
         if len(set(args.tasks)) != len(args.tasks) or not set(args.eval_tasks) <= set(args.tasks):
             parser.error("Tasks must be distinct; eval tasks must be a subset of training tasks")
@@ -171,21 +252,21 @@ def parse_args(argv=None):
             parser.error("Learning rate must be finite and positive; weight decay finite and nonnegative")
         if not math.isfinite(args.early_stopping_min_delta) or args.early_stopping_min_delta < 0:
             parser.error("Early stopping min delta must be finite and nonnegative")
-        if not 0 <= args.basis_residual_tolerance <= 1 or not 0 < args.projection_tolerance < 1:
-            parser.error("Invalid basis residual or projection tolerance")
-        if len(args.route_depths) != len(args.tasks) or len(args.depth_schedule) != len(args.tasks):
-            parser.error("Provide one route depth and loop schedule entry per task")
-        if any(k < 1 for k in args.depth_schedule):
-            parser.error("Depth schedule values must be positive")
-        if args.method == "projected" or args.method == "grouped" and args.projection != "none":
-            depths = args.depth_schedule if args.method == "grouped" else [args.loops] * len(args.tasks)
-            if any(d < 0 or d >= k for d, k in zip(args.route_depths, depths)):
+        if not math.isfinite(args.osft_tolerance) or not 0 < args.osft_tolerance < 1:
+            parser.error("OSFT tolerance must be finite and in (0,1)")
+        if not math.isfinite(args.olora_alpha) or args.olora_alpha <= 0:
+            parser.error("O-LoRA alpha must be finite and positive")
+        if not math.isfinite(args.olora_dropout) or not 0 <= args.olora_dropout < 1:
+            parser.error("O-LoRA dropout must be in [0,1)")
+        if any(not math.isfinite(v) or v < 0 for v in (args.olora_orthogonality_weight, args.olora_norm_weight)):
+            parser.error("O-LoRA regularization weights must be finite and nonnegative")
+        if not 0 <= args.basis_residual_tolerance <= 1:
+            parser.error("Invalid basis residual tolerance")
+        if args.route_depths is not None and len(args.route_depths) != len(args.tasks):
+            parser.error("Provide one route depth per task")
+        if args.method == "projected":
+            if args.basis_depth_mode != "task" and args.route_depths is not None:
+                parser.error("--route-depths requires --basis-depth-mode task")
+            if args.route_depths is not None and any(d < 0 or d >= args.loops for d in args.route_depths):
                 parser.error("Every route depth must satisfy 0 <= depth < K")
-            if args.method == "grouped" and depths != [4] * len(args.tasks):
-                parser.error("Grouped historical protection requires fixed K=4")
-        if args.resume_stage is not None:
-            if args.method != "lora" or not args.resume_checkpoint or not args.resume_summary:
-                parser.error("Resume requires method=lora, --resume-checkpoint and --resume-summary")
-            if not 0 <= args.resume_stage <= len(args.tasks):
-                parser.error("Resume stage must identify an existing task stage")
     return args
