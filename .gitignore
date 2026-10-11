@@ -6,6 +6,7 @@ containers/*.sif
 data/
 models/
 runs/
+reports/
 logs/
 external/
 archive/
