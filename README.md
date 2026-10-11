@@ -31,7 +31,7 @@ python3 scripts/experiment.py evaluate --help
 
 | 文件 | 用途 | `qsub -v` 参数 |
 |---|---|---|
-| `pbs/train.pbs` | 四种方法训练，再测试；默认全深度 Projected | `RUN_DIR`，可选 `METHOD`、`SEED` |
+| `pbs/train.pbs` | 四种方法训练，再测试；默认全深度 Projected | `RUN_DIR`，可选 `METHOD`、`SEED` 或 `SEEDS` |
 | `pbs/train_adaptive.pbs` | 可重选历史联合基；默认 joint_greedy | `RUN_DIR`，可选 `BASIS_STRATEGY`、`SEED` |
 | `pbs/evaluate.pbs` | 已有 checkpoint 的独立评估 | `RUN_DIR`、`EVAL_DIR`，可选 `SPLIT`、`CHECKPOINT_SCOPE` |
 | `pbs/test_seeds.pbs` | 已有直接微调 seed42–46 的最终 test | `TEST_SEED` |
@@ -49,6 +49,17 @@ qsub -v METHOD=olora,SEED=42,RUN_DIR=runs/new_olora_seed42 pbs/train.pbs
 qsub -v RUN_DIR=runs/new_full_seed42,EVAL_DIR=runs/new_full_seed42_test,SPLIT=test pbs/evaluate.pbs
 qsub -v TEST_SEED=42 pbs/test_seeds.pbs
 ```
+
+同一张 GPU 顺序跑多个 seed，只提交一个 job：
+
+```bash
+PBS_DRY_RUN=1 SEEDS=42:43:44:45:46 RUN_DIR=runs/new_projected_seeds bash pbs/train.pbs
+qsub -l walltime=48:00:00 -v METHOD=projected,SEEDS=42:43:44:45:46,RUN_DIR=runs/new_projected_seeds pbs/train.pbs
+```
+
+`SEEDS` 用冒号分隔且优先于 `SEED`；此时 `RUN_DIR` 是输出根目录，每次独立写入 `seed42/` 等子目录，从原始模型初始化。每个 seed 的训练和评估全部完成、GPU 进程退出后才开始下一个；任一步失败则作业退出，已完成结果保留。正式启动前检查全部 seed 目录不存在；重提时使用新的根目录，或只在 `SEEDS` 中填写尚未启动的 seed。所有 seed 共用 PBS 日志，输出配置中的 seed 和独立 summary 可用于对应。
+
+默认 PBS 仍是单 seed 的 12h 时限，多 seed 必须按总耗时覆盖 `walltime`。Miyabi regular-g 的单节点作业最长 48h（[官方队列说明](https://www.cc.u-tokyo.ac.jp/supercomputer/miyabi/service/job.php)）。历史 Projected 约 7.7–8.7h/seed，五次顺序运行约 39–44h，仍需为新配置留余量；该估计不适用于尚未测时的自适应基。OSFT 历史仅训练就约 17.4h/seed，五次无法放进一个 48h job；O-LoRA 历史训练约 9–10h/seed，还需加评估，应拆成较小 seed 组。顺序模式减少 job 数和同时占用的 GPU 数，总 GPU 小时基本不变，不会加速五次训练。
 
 所有可调选项均已列在对应 PBS 的 `CONFIG` 中：训练文件包含学习率、epoch、batch、early stopping、投影、W&B 和训练后评测；评测文件包含模型/数据路径、任务、循环次数、上下文、生成长度、temperature 和显存设置。测试/检查作业不训练，因此不添加无效的学习率等选项。训练配置里 `None` 表示未指定可选参数，评测配置中的继承行为有逐项注释。五次测试的历史 source 路径也列在 `pbs/test_seeds.pbs` 中。
 

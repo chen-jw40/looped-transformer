@@ -14,6 +14,58 @@ from scripts.pbs_launch import arguments
 
 
 class PBSConfigurationTests(unittest.TestCase):
+    def test_multi_seed_preview_uses_independent_paths_without_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "study"
+            env = {**os.environ, "PBS_DRY_RUN": "1", "PBS_O_WORKDIR": str(REPO_ROOT),
+                   "RUN_DIR": str(root), "METHOD": "projected", "SEED": "99",
+                   "SEEDS": "42:43:44:45:46"}
+            env.pop("OSFT_STUDY_ROOT", None)
+            env.pop("OLORA_STUDY_ROOT", None)
+            result = subprocess.run(["bash", str(REPO_ROOT / "pbs/train.pbs")],
+                                    env=env, check=True, capture_output=True, text=True)
+            remaining, records = result.stdout.strip(), []
+            while remaining:
+                record, end = json.JSONDecoder().raw_decode(remaining)
+                records.append(record)
+                remaining = remaining[end:].strip()
+            self.assertEqual([r["seed"] for r in records], [42, 43, 44, 45, 46])
+            self.assertEqual([Path(r["output_dir"]) for r in records],
+                             [root / f"seed{seed}" for seed in range(42, 47)])
+            self.assertTrue(all(r["dry_run"] and r["checkpoint_scope"] == "all"
+                                for r in records))
+            self.assertFalse(root.exists())
+
+    def test_multi_seed_preflight_and_failure_do_not_start_later_seeds(self):
+        source = (REPO_ROOT / "pbs/train.pbs").read_text().split("<<'PYCONFIG'\n", 1)[1]
+        source = source.rsplit("\nPYCONFIG", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "study"
+            env = {"PBS_DRY_RUN": "0", "RUN_DIR": str(root), "METHOD": "projected",
+                   "SEEDS": "42:43:44:45:46"}
+            with patch.dict(os.environ, env, clear=True):
+                (root / "seed46").mkdir(parents=True)
+                with patch("scripts.pbs_launch.launch") as launch:
+                    with self.assertRaises(FileExistsError):
+                        exec(compile(source, "train.pbs", "exec"), {})
+                    launch.assert_not_called()
+                (root / "seed46").rmdir()
+                with patch("scripts.pbs_launch.launch", side_effect=[None, RuntimeError("failed")]) as launch:
+                    with self.assertRaisesRegex(RuntimeError, "failed"):
+                        exec(compile(source, "train.pbs", "exec"), {})
+                    self.assertEqual([call.args[1]["seed"] for call in launch.call_args_list], [42, 43])
+                for seeds in ("42:42", "", "42:-1", "42:bad"):
+                    with self.subTest(seeds=seeds), patch.dict(os.environ, {"SEEDS": seeds}):
+                        with patch("scripts.pbs_launch.launch") as launch:
+                            with self.assertRaises(ValueError):
+                                exec(compile(source, "train.pbs", "exec"), {})
+                            launch.assert_not_called()
+                with patch.dict(os.environ, {"RUN_DIR": str(REPO_ROOT / "result/new_study")}):
+                    with patch("scripts.pbs_launch.launch") as launch:
+                        with self.assertRaisesRegex(ValueError, "not result"):
+                            exec(compile(source, "train.pbs", "exec"), {})
+                        launch.assert_not_called()
+
     def test_every_pbs_can_preview_its_actual_settings_without_execution(self):
         expected = {"train": ["train"], "base": ["base"], "evaluate": ["evaluate"],
                     "test_seeds": ["test-seeds"], "validate": ["validate", "validate"]}

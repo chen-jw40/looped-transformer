@@ -6,15 +6,19 @@
 #PBS -l walltime=12:00:00
 #PBS -j oe
 # 当前默认 Projected：旧实验实测 7–8.5h，预留全深度基与全阶段评估开销；其他方法另估时限。
+# 多 seed 顺序运行：qsub -l walltime=48:00:00 -v SEEDS=42:43:44:45:46,RUN_DIR=runs/new_projected_seeds pbs/train.pbs
 set -euo pipefail
 cd "${PBS_O_WORKDIR:-$PWD}"
 
 # 以下为 Python 配置；PBS_DRY_RUN=1 时仅打印解析结果，不申请/启动 GPU 进程。
 python3 - <<'PYCONFIG'
 import os
+from pathlib import Path
 from scripts.pbs_launch import launch
+from scripts.parameters import REPO_ROOT
 
-# 在这里修改实验参数；qsub -v 仍可覆盖 METHOD、SEED、RUN_DIR。
+# qsub -v 可覆盖 METHOD、SEED、RUN_DIR；SEEDS=42:43:44:45:46 启用单卡顺序模式。
+# 多 seed 时 RUN_DIR 是根目录，实际输出到其 seedXX 子目录；SEEDS 优先于 SEED。
 METHOD = os.environ.get("METHOD", "projected")  # full / projected / osft / olora
 TASKS = ["FOMC", "ScienceQA", "NumGLUE-cm", "NumGLUE-ds",
          "C-STANCE", "MeetingBank", "Py150", "20Minuten"]
@@ -89,7 +93,27 @@ CONFIG = {
     "wandb_mode": "disabled",  # online / offline / disabled
     "dry_run": False,
 }
-launch("train", CONFIG)
+if "SEEDS" in os.environ:
+    seeds = [int(value) for value in os.environ["SEEDS"].split(":")]
+    if any(seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("SEEDS must contain distinct nonnegative integers separated by ':'")
+    root = Path(os.environ.get("RUN_DIR", f"runs/new_{METHOD}_seeds"))
+    configs = [{**CONFIG, "seed": seed, "output_dir": str(root / f"seed{seed}")}
+               for seed in seeds]
+else:
+    configs = [CONFIG]
+
+# 先检查全部目录，避免跑完前几个 seed 才发现后续输出目录已存在。
+preview = os.environ.get("PBS_DRY_RUN") == "1" or CONFIG["dry_run"]
+for config in configs:
+    output = (REPO_ROOT / config["output_dir"]).resolve()
+    if output.is_relative_to((REPO_ROOT / "result").resolve()):
+        raise ValueError("New training experiments must write to runs/, not result/")
+    if not preview and output.exists():
+        raise FileExistsError(output)
+for config in configs:
+    # launch 等待训练子进程和全部评估结束，再启动下一个 seed；失败时退出。
+    launch("train", config)
 # 多 seed study 的最后一个完成作业自动汇总；普通独立运行不设置此变量。
 if os.environ.get("OLORA_STUDY_ROOT"):
     launch("summarize-study", {"output_root": os.environ["OLORA_STUDY_ROOT"],
