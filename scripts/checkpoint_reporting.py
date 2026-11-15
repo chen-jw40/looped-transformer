@@ -16,10 +16,15 @@ def run(args):
     with (args.run_dir / "summary.json").open(encoding="utf-8") as handle:
         summary = json.load(handle)
     config = summary["config"]
-    ordered_names = [name for name, _ in checkpoint_plan(summary, args.run_dir)]
+    available = {name for name, _ in checkpoint_plan(summary, args.run_dir)}
+    expected_names = (['joint_final'] if config.get('method') == 'joint' else
+        [f'{index:02d}_after_{task}' for index, task in enumerate(config['tasks'], 1)])
+    # Pruned weights still have valid raw evaluations needed for BWT/forgetting.
+    ordered_names = [name for name in expected_names
+                     if name in available or name in summary.get('evaluations', {})]
     if args.checkpoint not in ordered_names:
         raise ValueError(f"Unknown checkpoint: {args.checkpoint}")
-    stage = int(args.checkpoint[:2])
+    stage = len(config["tasks"]) if config.get("method") == "joint" else int(args.checkpoint[:2])
     through_current = ordered_names[:ordered_names.index(args.checkpoint) + 1]
     evaluations = {name: summary["evaluations"][name] for name in through_current
                    if summary.get("evaluations", {}).get(name)}
@@ -27,7 +32,7 @@ def run(args):
         raise ValueError(f"{args.checkpoint} has no evaluation results")
     matrix, forgetting = continual_metrics(evaluations, config["tasks"], config.get("primary_metrics"))
     aggregate = continual_aggregates(matrix, forgetting, config["tasks"])
-    if len(evaluations) == 1 and len(config["tasks"]) > 1:
+    if config.get("method") == "joint" or (len(evaluations) == 1 and len(config["tasks"]) > 1):
         forgetting = {}
         aggregate["backward_transfer"] = None
         aggregate["mean_final_forgetting_from_best"] = None

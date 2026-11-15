@@ -14,19 +14,19 @@ from scripts.experiment import main
 
 
 class ExperimentEntryTests(unittest.TestCase):
-    def test_all_methods_share_eight_tasks_and_early_stopping(self):
+    def test_all_methods_share_eight_tasks_and_fixed_epochs(self):
         for method in ["full", "projected", "osft"]:
             args = parse_args(["train", "--method", method, "--output-dir", "runs/new"])
             self.assertEqual(args.tasks, TASKS)
             self.assertEqual(args.eval_split, "test")
-            self.assertTrue(args.early_stopping)
+            self.assertFalse(args.early_stopping)
             self.assertEqual(args.early_stopping_max_evals, 6)
             config = training_config(args)
             self.assertEqual(config["primary_metrics"]["20Minuten"], "sari")
             self.assertNotIn("depth_schedule", config)
 
-    def test_removed_lora_methods_are_rejected_before_execution(self):
-        for method in ["lora", "grouped"]:
+    def test_unsupported_methods_are_rejected_before_execution(self):
+        for method in ["grouped", "depth_lora"]:
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(["train", "--method", method, "--output-dir", "runs/unused"])
 
@@ -35,7 +35,7 @@ class ExperimentEntryTests(unittest.TestCase):
         config = training_config(args)
         self.assertNotIn("basis_depth_mode", config)
         self.assertEqual(config["route_depths"], [0, 0, 1, 1, 2, 2, 3, 3])
-        self.assertEqual(config["checkpoint_scope"], "final")
+        self.assertEqual(config["checkpoint_scope"], "all")
 
     def test_dry_run_never_launches_a_container_or_creates_outputs(self):
         with tempfile.TemporaryDirectory() as temp, patch("scripts.experiment.run_in_container") as launch:
@@ -79,6 +79,7 @@ class ExperimentEntryTests(unittest.TestCase):
             image.parent.mkdir(parents=True)
             image.touch()
             with patch("scripts.runtime.REPO_ROOT", root), \
+                 patch("scripts.runtime.CODE_ROOT", root), \
                  patch("scripts.runtime.shutil.which", return_value="/usr/bin/apptainer"):
                 command, env = container_command("vllm", ["worker", "--run-dir", "runs/test"])
             self.assertNotIn("bash", command)

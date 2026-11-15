@@ -1,8 +1,6 @@
-"""Compare matched continual-learning runs, preserving sources and score scales."""
-from __future__ import annotations
-
+"""Summarize arbitrary complete runs without study-specific launchers."""
+from collections import defaultdict
 import csv
-import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -11,108 +9,82 @@ import statistics
 from scripts.parameters import REPO_ROOT
 
 
-PROTOCOL_KEYS = ("model", "data_root", "tasks", "eval_tasks", "loops", "eval_loops",
-                 "train_limit", "epochs", "learning_rate", "weight_decay", "micro_batch_size",
-                 "gradient_accumulation", "max_length", "truncate_long_prompts", "early_stopping",
-                 "early_stopping_steps", "early_stopping_max_evals", "early_stopping_samples",
-                 "early_stopping_seed", "early_stopping_patience", "early_stopping_min_delta",
-                 "eval_split", "eval_limit", "temperature", "max_new_tokens", "max_new_tokens_by_task",
-                 "primary_metrics")
+def score_100(cell):
+    return cell['value'] * (1 if cell['metric'] in {'similarity', 'sari'} else 100)
 
 
-def score_100(result):
-    return result["value"] * (1 if result["metric"] in {"similarity", "sari"} else 100)
+def method_name(config):
+    if config['method'] == 'projected':
+        return {'joint_greedy': 'joint', 'joint_local': 'local'}.get(config.get('basis_strategy'), 'projected')
+    return 'mixed' if config['method'] == 'joint' else config['method']
 
 
 def run(args):
-    root = args.output_root.resolve()
-    if root.is_relative_to((REPO_ROOT / "result").resolve()):
-        raise ValueError("New study statistics must not write to result/")
-    if not root.is_dir():
-        raise FileNotFoundError(root)
-    with (root / ".study_statistics.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        runs, sources, protocol, counts, hashes = {}, [], None, None, None
-        for method in args.methods:
-            runs[method] = []
-            for seed in args.seeds:
-                path = root / method / f"seed{seed}" / "summary.json"
-                raw = path.read_bytes() if path.exists() else b""
-                summary = json.loads(raw) if raw else {}
-                config = summary.get("config", {})
-                tasks = config.get("tasks", [])
-                complete = bool(tasks) and summary.get("training_status") == "complete"
-                for index, task in enumerate(tasks, 1):
-                    name = f"{index:02d}_after_{task}"
-                    complete &= summary.get("stage_status", {}).get(name, {}).get("evaluation") == "complete"
-                    complete &= set(summary.get("evaluations", {}).get(name, {})) == set(tasks[:index])
-                if not complete:
-                    if args.if_ready:
-                        print(f"Study statistics pending: {path}")
-                        return
-                    raise RuntimeError(f"Incomplete study run: {path}")
-                if config["seed"] != seed or config["method"] != method or config["eval_split"] != "test":
-                    raise ValueError(f"Wrong method, seed or split: {path}")
-                current_protocol = {key: config.get(key) for key in PROTOCOL_KEYS}
-                current_hashes = {(entry["task"], entry["split"]): entry["sha256"]
-                                  for entry in summary["data_sources"]}
-                expected_hash_keys = {(task, split) for task in tasks for split in ("train", "eval", "test")}
-                if set(current_hashes) != expected_hash_keys:
-                    raise ValueError(f"Missing data source hashes: {path}")
-                current_counts = {(name, task): result["samples"] for name, results in summary["evaluations"].items()
-                                  for task, result in results.items()}
-                if protocol is None:
-                    protocol, hashes, counts = current_protocol, current_hashes, current_counts
-                elif (protocol, hashes, counts) != (current_protocol, current_hashes, current_counts):
-                    raise ValueError(f"Training/evaluation protocols, dataset hashes or sample counts differ: {path}")
-                if config.get("eval_limit") is not None:
-                    raise ValueError("Formal study statistics require full test evaluation")
-                final = f"{len(tasks):02d}_after_{tasks[-1]}"
-                matrix = summary["performance_matrix"]
-                values = {task: score_100(matrix[final][task]) for task in tasks}
-                diagonal = [score_100(matrix[f"{i:02d}_after_{task}"][task])
-                            for i, task in enumerate(tasks, 1)]
-                values["final_macro_average"] = statistics.mean(values.values())
-                values["immediate_task_macro_average"] = statistics.mean(diagonal)
-                if len(tasks) < 2:
-                    raise ValueError("BWT requires at least two tasks")
-                values["backward_transfer"] = statistics.mean(
-                    values[task] - diagonal[i] for i, task in enumerate(tasks[:-1]))
-                values["mean_final_forgetting_from_best"] = statistics.mean(
-                    max(score_100(matrix[f"{j:02d}_after_{tasks[j-1]}"][task])
-                        for j in range(i + 1, len(tasks) + 1)) - values[task]
-                    for i, task in enumerate(tasks))
-                runs[method].append(values)
-                sources.append({"method": method, "seed": seed, "summary": str(path),
-                                "summary_sha256": hashlib.sha256(raw).hexdigest(),
-                                "training_status": summary["training_status"], "evaluation_status": "complete",
-                                "samples": {f"{name}/{task}": count for (name, task), count in current_counts.items()},
-                                "data_sources": summary["data_sources"],
-                                "config": config, "recovery_history": summary.get("recovery_history", []),
-                                "osft_protocol": summary.get("osft_protocol"),
-                                "olora_protocol": summary.get("olora_protocol")})
-        rows = []
-        for method, results in runs.items():
-            for metric in results[0]:
-                values = [result[metric] for result in results]
-                rows.append({"method": method, "metric": metric, "n": len(values),
-                             "unit": "percentage points" if metric in {"backward_transfer", "mean_final_forgetting_from_best"} else "0-100",
-                             **{f"seed{seed}": value for seed, value in zip(args.seeds, values)},
-                             "mean": statistics.mean(values), "sample_std": statistics.stdev(values)})
-        with (root / "scores.csv").open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-        payload = {"status": "complete", "split": "test", "seeds": args.seeds, "std_ddof": 1,
-                   "methods": args.methods, "protocol": protocol, "scores": rows, "sources": sources}
-        (root / "statistics.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        lines = ["# Ouro " + " / ".join(args.methods) + "：匹配协议复现", "",
-                 "所有阶段完整 test；混合指标统一到 0–100。样本标准差 ddof=1。",
-                 "各方法的实际配置与来源保存在 statistics.json。", "",
-                 "| 方法 | 指标 | 均值 | 样本标准差 | n | 单位 |",
-                 "|---|---|---:|---:|---:|---|"]
-        for row in rows:
-            lines.append(f"| {row['method']} | {row['metric']} | {row['mean']:.4f} | {row['sample_std']:.4f} | {row['n']} | {row['unit']} |")
-        lines += ["", "逐 seed 分数见 scores.csv；来源路径、哈希、配置和样本数见 statistics.json。"]
-        (root / "summary.md").write_text("\n".join(lines) + "\n")
-        print(f"Matched study statistics saved to {root}")
+    output = args.output_dir.resolve()
+    if output.is_relative_to((REPO_ROOT / 'result').resolve()):
+        raise ValueError('Statistics must write outside result/')
+    groups, sources, seen = defaultdict(list), [], set()
+    for run_dir in args.runs:
+        path = (run_dir / 'summary.json').resolve()
+        if path in seen:
+            raise ValueError(f'Duplicate run: {path}')
+        seen.add(path)
+        raw = path.read_bytes()
+        summary = json.loads(raw)
+        config = summary['config']
+        tasks = config['tasks']
+        mixed = config['method'] == 'joint'
+        if summary.get('training_status') != 'complete' or config['eval_split'] != 'test' or config.get('eval_limit') is not None:
+            raise ValueError(f'Run requires completed training and full test: {path}')
+        stages = ['joint_final'] if mixed else [f'{i:02d}_after_{t}' for i, t in enumerate(tasks, 1)]
+        counts = {}
+        for i, stage in enumerate(stages, 1):
+            cells = summary['evaluations'].get(stage, {})
+            if set(cells) != set(tasks if mixed else tasks[:i]) or summary['stage_status'][stage]['evaluation'] != 'complete':
+                raise ValueError(f'Incomplete test stage: {path}/{stage}')
+            for task, cell in cells.items():
+                if cell['samples'] <= 0 or task in counts and counts[task] != cell['samples']:
+                    raise ValueError(f'Inconsistent test sample counts: {path}/{task}')
+                counts[task] = cell['samples']
+        matrix = summary['performance_matrix']
+        final = {t: score_100(matrix[stages[-1]][t]) for t in tasks}
+        diagonal = None if mixed else [score_100(matrix[stage][task]) for stage, task in zip(stages, tasks)]
+        values = dict(final_macro_100=statistics.mean(final.values()),
+                      acquisition_macro_100=statistics.mean(diagonal) if diagonal else None,
+                      bwt_pp=statistics.mean(final[t] - diagonal[i] for i, t in enumerate(tasks[:-1]))
+                      if diagonal and len(tasks) > 1 else None)
+        method = method_name(config)
+        protocol = {k:v for k,v in config.items() if k not in {'output_dir', 'seed', 'wandb_run_name', 'wandb_mode'}}
+        hashes = sorted((d['task'], d['split'], d['sha256']) for d in summary['data_sources'])
+        key = (method, json.dumps(protocol, sort_keys=True), json.dumps(hashes), json.dumps(counts, sort_keys=True))
+        if any(r['seed'] == config['seed'] for r in groups[key]):
+            raise ValueError(f'Duplicate seed within one protocol: {path}')
+        groups[key].append(dict(seed=config['seed'], scores=final, **values))
+        sources.append(dict(method=method, seed=config['seed'], summary=str(path),
+                            sha256=hashlib.sha256(raw).hexdigest(), config=config,
+                            split='test', status='complete', test_samples=counts,
+                            data_sources=summary['data_sources'], metrics=values,
+                            algorithm_protocols={k:v for k,v in summary.items() if k.endswith('_protocol')}))
+    aggregates = []
+    for key, rows in groups.items():
+        metrics = {}
+        for metric in ('final_macro_100', 'acquisition_macro_100', 'bwt_pp'):
+            values = [r[metric] for r in rows if r[metric] is not None]
+            metrics[metric] = dict(n=len(values), mean=statistics.mean(values) if values else None,
+                                   sample_sd=statistics.stdev(values) if len(values) > 1 else None)
+        aggregates.append(dict(method=key[0], n=len(rows), seeds=sorted(r['seed'] for r in rows),
+                               protocol=json.loads(key[1]), statistics=metrics, per_seed=rows))
+    if output.exists():
+        raise FileExistsError(output)
+    output.mkdir(parents=True)
+    payload = dict(split='test', score_scale='0-100; task macro average; BWT in points', sd_ddof=1,
+                   groups=aggregates, sources=sources)
+    (output / 'statistics.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+    with (output / 'scores.csv').open('w', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=['group', 'method', 'n', 'metric', 'mean', 'sample_sd'])
+        writer.writeheader()
+        for i, group in enumerate(aggregates, 1):
+            for metric, stat in group['statistics'].items():
+                writer.writerow(dict(group=i, method=group['method'], n=stat['n'], metric=metric,
+                                     mean=stat['mean'], sample_sd=stat['sample_sd']))
+    print(f'Saved {len(sources)} complete runs in {len(aggregates)} protocol groups to {output}')

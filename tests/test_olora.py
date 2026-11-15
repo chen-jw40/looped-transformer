@@ -156,7 +156,7 @@ def test_training_adds_regularization_and_reports_ce_separately(tmp_path):
 
     args = parse_args(["train", "--method", "olora", "--output-dir", str(tmp_path),
                        "--train-limit", "2", "--gradient-accumulation", "2",
-                       "--no-early-stopping", "--max-length", "20", "--learning-rate", "0.1"])
+                       "--no-early-stopping", "--epochs", "1", "--max-length", "20", "--learning-rate", "0.1"])
     model = TinyModel()
 
     class Penalty:

@@ -10,6 +10,14 @@ from ouro_pipeline.projected_full import iter_full_linears
 from ouro_pipeline.projection_utils import depth_basis_key
 
 
+ACTIVATION_SAMPLING_PROTOCOL = {
+    "version": "content_stratified_midpoints_v1",
+    "eligible_tokens": "attention_mask=1, excluding tokenizer special token IDs",
+    "positions": "midpoint of each equal-size stratum of eligible positions; no RNG",
+    "alignment": "same token positions across physical modules and loop depths",
+}
+
+
 @dataclass
 class BasisUpdate:
     layer: str
@@ -39,6 +47,8 @@ class FullDepthActivationCollector:
         self.counts = {}
         self.current_depth = {}
         self.handles = []
+        self.valid_positions = None
+        self.position_count = None
         selected = dict(iter_full_linears(model, scope=scope))
         core = model.model
         for index, decoder in enumerate(core.layers):
@@ -75,15 +85,35 @@ class FullDepthActivationCollector:
             self.close()
             raise RuntimeError(f"No trainable linear weights found for scope={scope}")
 
+    def set_batch(self, input_ids, attention_mask, special_token_ids):
+        """Restrict this forward pass to non-padding, non-special content tokens."""
+        if input_ids.ndim != 2 or input_ids.shape != attention_mask.shape:
+            raise ValueError("Sampling requires matching [batch, sequence] IDs and attention mask")
+        valid = attention_mask.detach().bool().clone()
+        for token_id in set(special_token_ids):
+            if token_id is not None:
+                valid &= input_ids != token_id
+        self.position_count = input_ids.numel()
+        self.valid_positions = valid.reshape(-1).nonzero().flatten()
+
     def _record(self, key, value):
         remaining = self.max_vectors - self.counts.get(key, 0)
         if remaining <= 0:
             return
         rows = value.detach().reshape(-1, value.shape[-1])
-        take = min(remaining, self.vectors_per_call, rows.shape[0])
+        if self.valid_positions is None:
+            # Tensor-only callers may have no token IDs (e.g. model unit tests).
+            valid = torch.arange(rows.shape[0], device=rows.device)
+        else:
+            if rows.shape[0] != self.position_count:
+                raise ValueError(f"{key}: activation positions do not match the sampling batch")
+            valid = self.valid_positions
+        take = min(remaining, self.vectors_per_call, valid.numel())
         if not take:
             return
-        indices = torch.linspace(0, rows.shape[0] - 1, take, device=rows.device).long()
+        # Integer stratum midpoints avoid the endpoint-only failure at take=2.
+        positions = ((2 * torch.arange(take, device=rows.device) + 1) * valid.numel()) // (2 * take)
+        indices = valid.index_select(0, positions)
         self.chunks.setdefault(key, []).append(rows.index_select(0, indices).float().cpu())
         self.counts[key] = self.counts.get(key, 0) + take
 

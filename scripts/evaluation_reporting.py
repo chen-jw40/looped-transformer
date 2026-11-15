@@ -2,6 +2,8 @@
 
 
 def _stage(checkpoint):
+    if checkpoint == "joint_final":
+        return 0  # One joint-training checkpoint, with no acquisition stages.
     return int(checkpoint[:2])
 
 

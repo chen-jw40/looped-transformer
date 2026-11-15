@@ -30,7 +30,10 @@ def main(argv=None):
                                 "--batch-size", str(args.batch_size),
                                 "--gpu-memory-utilization", str(args.gpu_memory_utilization)]))
             return
-        from ouro_pipeline.full_training import run
+        if args.method == "joint":
+            from ouro_pipeline.joint_training import run
+        else:
+            from ouro_pipeline.full_training import run
         run(args)
     elif args.command in {"worker", "base", "report"}:
         runtime = "training" if args.command == "report" else "vllm"
@@ -47,18 +50,15 @@ def main(argv=None):
     elif args.command == "evaluate":
         from ouro_pipeline.evaluation import run
         run(args)
-    elif args.command == "test-seeds":
-        from scripts.test_runs import run
-        run(args)
-        if not args.prepare_only:
-            from scripts.test_statistics import run as summarize
-            summarize(parse_args(["summarize", "--output-root", str(args.output_root), "--if-ready"]))
     elif args.command == "summarize":
-        from scripts.test_statistics import run
-        run(args)
-    elif args.command == "summarize-study":
         from scripts.study_statistics import run
         run(args)
+    elif args.command == "prepare-cl15":
+        from scripts.prepare_data import prepare_data
+        manifest = prepare_data(args.output_dir, args.source)
+        print(json.dumps({"data_root": str(args.output_dir),
+                          "tasks": len(manifest["tasks"]),
+                          "test_samples": sum(t["counts"]["test"] for t in manifest["tasks"].values())}))
     elif args.command in {"recompute", "validate"}:
         needs_gpu = args.command == "validate" and args.kind in {"model", "gpu"}
         needs_training = args.command == "recompute" or needs_gpu

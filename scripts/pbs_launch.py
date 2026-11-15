@@ -17,7 +17,7 @@ def arguments(command, settings):
                 argv.append(flag)
             elif key in {"early_stopping", "truncate_long_prompts"}:
                 argv.append("--no-" + key.replace("_", "-"))
-            elif key not in {"dry_run", "train_only", "prepare_only"}:
+            elif key not in {"dry_run", "train_only", "resume"}:
                 raise ValueError(f"Unsupported boolean setting: {key}")
         elif isinstance(value, dict):
             argv.extend([flag, *(f"{name}={item}" for name, item in value.items())])

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import sys
 from decimal import Decimal, InvalidOperation
 
 from fuzzywuzzy import fuzz
@@ -9,6 +8,10 @@ from nltk.translate.bleu_score import sentence_bleu
 from rouge import Rouge
 
 from ouro_pipeline.sari import corpus_sari
+from ouro_pipeline.rouge_compat import install_iterative_lcs
+from scripts.parameters import CL15_TASKS
+
+install_iterative_lcs()
 
 
 def _tokens(text: str):
@@ -94,12 +97,6 @@ def _text_metrics(predictions, references):
         reference = (reference or "").strip()
         if not prediction or not reference:
             continue
-        # rouge==1.0.1 reconstructs the LCS recursively. Long summaries can
-        # exceed Python's default depth even though the dynamic-programming
-        # computation itself is valid.
-        required_depth = 2 * (len(prediction.split()) + len(reference.split())) + 100
-        if required_depth > sys.getrecursionlimit():
-            sys.setrecursionlimit(min(max(required_depth, 10_000), 50_000))
         bleu_1.append(_bleu(reference, prediction, 1))
         bleu_4.append(_bleu(reference, prediction, 4))
         try:
@@ -183,6 +180,6 @@ def evaluate_task(
             "MeetingBank": "TRACE BLEU/ROUGE",
             "20Minuten": "TRACE BLEU/ROUGE/SARI (13a tokenization)",
             "Py150": "TRACE literal-normalized fuzzy similarity",
-        }.get(task, "TRACE strict exact match"),
+        }.get(task, "CL15 label exact match" if task in CL15_TASKS else "TRACE strict exact match"),
         **extra_metrics,
     }

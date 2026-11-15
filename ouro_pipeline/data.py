@@ -105,6 +105,18 @@ class AnswerOnlyCollator:
         return batch
 
 
+class MixedAnswerOnlyCollator(AnswerOnlyCollator):
+    """Retain each task's truncation policy inside a mixed training batch."""
+
+    def _encode(self, record):
+        policy = self.prompt_truncation
+        if policy != "error":
+            policy = "left" if record["_task"] == "Py150" else "right"
+        return AnswerOnlyCollator(
+            self.tokenizer, self.max_length, self.inference, policy,
+        )._encode(record)
+
+
 def token_length_report(records, tokenizer, max_length):
     lengths = []
     answer_lengths = []

@@ -2,4 +2,5 @@
 # The public ARM64 wheel is CPU-only. Use this environment for data preparation
 # and static tests; GPU jobs use the CUDA PyTorch supplied by the container.
 torch==2.6.0
+pytest>=8,<9
 

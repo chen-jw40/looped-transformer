@@ -67,6 +67,48 @@ def test_collects_only_selected_depth_for_every_linear():
     assert collector.handles == []
 
 
+@pytest.mark.parametrize("take, expected", [(1, [4]), (2, [2, 8]), (16, [1, 2, 3, 4, 8, 9])])
+def test_content_sampling_excludes_special_and_padding_and_covers_strata(take, expected):
+    model = TinyOuro()
+    # Identical BOS/EOS IDs and unequal sequence lengths, with an interior special token.
+    ids = torch.tensor([[0, 11, 12, 13, 14, 0], [0, 99, 21, 22, 0, 88]])
+    mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 0]])
+    values = torch.arange(12 * 5).reshape(2, 6, 5).float()
+    rng = torch.random.get_rng_state()
+    with FullDepthActivationCollector(model, 64, take) as collector:
+        collector.set_batch(ids, mask, {0, 99, None})
+        model(values)
+        samples = collector.tensors()
+    torch.testing.assert_close(samples["layers.0.self_attn.q_proj@ut0"], values.reshape(-1, 5)[expected])
+    assert all(rows.shape == (len(expected), 5) for rows in samples.values())
+    assert {key.rsplit("@", 1)[-1] for key in samples} == {"ut0", "ut1"}
+    assert torch.equal(torch.random.get_rng_state(), rng)
+
+
+def test_content_sampling_respects_budget_and_refreshes_mask_between_batches():
+    model = TinyOuro()
+    values = torch.arange(6 * 5).reshape(1, 6, 5).float()
+    with FullDepthActivationCollector(model, 3, 2) as collector:
+        collector.set_batch(torch.tensor([[0, 11, 12, 13, 14, 0]]), torch.ones(1, 6), {0})
+        collector._record("test", values)
+        collector.set_batch(torch.tensor([[0, 0, 21, 22, 0, 0]]), torch.ones(1, 6), {0})
+        collector._record("test", values + 100)
+        collector._record("test", values + 200)
+        torch.testing.assert_close(collector.tensors()["test"],
+                                   torch.stack([values[0, 2], values[0, 4], values[0, 3] + 100]))
+
+
+def test_content_sampling_empty_tokens_and_shape_mismatch():
+    with FullDepthActivationCollector(TinyOuro(), 10, 2) as collector:
+        collector.set_batch(torch.zeros(1, 4, dtype=torch.long), torch.ones(1, 4), {0})
+        collector._record("empty", torch.randn(1, 4, 5))
+        assert collector.tensors() == {}
+        with pytest.raises(ValueError, match="activation positions"):
+            collector._record("bad", torch.randn(1, 3, 5))
+        with pytest.raises(ValueError, match="matching"):
+            collector.set_batch(torch.zeros(1, 4), torch.ones(1, 3), {0})
+
+
 def test_projected_full_weights_survive_adamw_steps():
     torch.manual_seed(5)
     model = TinyOuro()
@@ -171,7 +213,8 @@ def test_legacy_task_depths_are_explicit_and_validated():
 
 
 @pytest.mark.parametrize("mode,strategy", [("all", "append"), ("task", "append"), ("last", "append"),
-                                          ("all", "joint_greedy"), ("all", "joint_pca"), ("last", "joint_pca")])
+                                          ("all", "joint_greedy"),
+                                          ("all", "joint_local"), ("last", "joint_local")])
 def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path, mode, strategy):
     """CPU integration: real training, collector, cumulative bases and AdamW constraint."""
     from ouro_pipeline import full_training
@@ -234,6 +277,11 @@ def test_two_task_training_collects_and_preserves_history_on_real_ouro(tmp_path,
         assert set(stores[-1].history) == expected
         assert all(h["task_count"] == 2 for h in stores[-1].history.values())
         assert summary["projection_protocol"]["basis_strategy"] == strategy
+        if strategy == "joint_local":
+            assert summary["projection_protocol"]["selection_gain_scope"] == "source_depth_only"
+            assert summary["projection_protocol"]["candidate_orthogonalization"] == "global across all depths"
+            assert all(u["selection_gain_scope"] == "source_depth_only"
+                       for stage in summary["stages"] for u in stage["basis_updates"])
     diagnostics = summary["training"][1]["projection_diagnostics"]
     assert diagnostics["historical_basis_depths"] == (depths if strategy == "append" else [])
     assert diagnostics["protected_linear_weights"] == 9

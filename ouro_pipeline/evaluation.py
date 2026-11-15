@@ -7,14 +7,21 @@ import json
 from pathlib import Path
 
 from ouro_pipeline.evaluation_io import save_summary
-from scripts.parameters import REPO_ROOT, PRIMARY_METRICS
+from scripts.parameters import REPO_ROOT, primary_metrics
 from scripts.runtime import run_in_container
 
 
 def checkpoint_plan(summary, run_dir):
+    if summary["config"].get("method") == "joint":
+        return [("joint_final", len(summary["config"]["tasks"]))] if (run_dir / "checkpoints/joint_final").is_dir() else []
     return [(f"{stage:02d}_after_{task}", stage)
             for stage, task in enumerate(summary["config"]["tasks"], 1)
             if (run_dir / "checkpoints" / f"{stage:02d}_after_{task}").is_dir()]
+
+
+def final_checkpoint_name(summary):
+    config = summary["config"]
+    return "joint_final" if config.get("method") == "joint" else f"{len(config['tasks']):02d}_after_{config['tasks'][-1]}"
 
 
 def tasks_by_depth(summary, run_dir, checkpoint, stage):
@@ -61,15 +68,15 @@ def evaluation_root(args):
         return output
     planned = checkpoint_plan(original, source)
     if args.checkpoint_scope == "final":
-        expected = f"{len(original['config']['tasks']):02d}_after_{original['config']['tasks'][-1]}"
+        expected = final_checkpoint_name(original)
         if not planned or planned[-1][0] != expected:
             raise FileNotFoundError(f"Final training checkpoint is missing: {expected}")
         planned = planned[-1:]
     if not planned:
         raise FileNotFoundError(f"No checkpoints under {source}")
-    summary = {key: deepcopy(original[key]) for key in ["config", "method", "training", "precision"] if key in original}
+    summary = {key: deepcopy(original[key]) for key in ["config", "method", "training", "precision", "joint_protocol", "data_sources"] if key in original}
     summary["config"].update(output_dir=str(output), eval_split=split, eval_limit=None,
-                             primary_metrics=PRIMARY_METRICS, wandb_mode="disabled")
+                             primary_metrics=primary_metrics(original["config"]["tasks"]), wandb_mode="disabled")
     summary["config"].update(overrides)
     if "eval_loops" in overrides:
         summary["config"].pop("depth_schedule", None)
@@ -93,7 +100,7 @@ def run(args):
     if not planned:
         raise FileNotFoundError(f"No saved checkpoints under {root}")
     if args.checkpoint_scope == "final":
-        expected = f"{len(summary['config']['tasks']):02d}_after_{summary['config']['tasks'][-1]}"
+        expected = final_checkpoint_name(summary)
         if planned[-1][0] != expected:
             raise FileNotFoundError(f"Final training checkpoint is missing: {expected}")
         planned = planned[-1:]
@@ -110,3 +117,5 @@ def run(args):
         if missing:
             raise RuntimeError(f"{checkpoint}: missing evaluations: {sorted(missing)}")
         run_in_container("training", ["report", "--run-dir", str(root), "--checkpoint", checkpoint])
+    from ouro_pipeline.checkpoint_retention import after_evaluation
+    after_evaluation(root, REPO_ROOT)

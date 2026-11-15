@@ -153,6 +153,22 @@ class ContinualOLoRA:
                                     "scaling": module.scaling}
                             for name, module in self.modules.items()}}
 
+    @torch.no_grad()
+    def load_adapter_state(self, state):
+        if state.get("reference_commit") != REFERENCE_COMMIT or state["modules"].keys() != self.modules.keys():
+            raise ValueError("Incompatible O-LoRA state")
+        for name, module in self.modules.items():
+            saved = state["modules"][name]
+            if (saved["scaling"] != module.scaling or saved["A"].shape != (state["stage"] * module.rank, module.in_features)
+                    or saved["B"].shape != (module.out_features, state["stage"] * module.rank)):
+                raise ValueError("O-LoRA rank or scaling changed")
+            module.old_A = saved["A"].to(module.A).clone()
+            module.old_B = saved["B"].to(module.B).clone()
+            module.B.zero_()
+            module.A.requires_grad_(False)
+            module.B.requires_grad_(False)
+        self.stage, self.consolidated = state["stage"], True
+
     @contextmanager
     def dense_export(self):
         try:

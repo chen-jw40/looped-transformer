@@ -50,7 +50,7 @@ class HistoricalFullWeightProjection:
     non-linear parameters or guarantee unchanged recurrent-network outputs.
     """
 
-    def __init__(self, model, bases, scope="all-linear", joint_bases=None):
+    def __init__(self, model, bases, scope="all-linear", joint_bases=None, *, linears=None):
         if joint_bases is not None and bases:
             raise ValueError("Provide either depth banks or joint bases, not both")
         self.constraints = []
@@ -60,7 +60,8 @@ class HistoricalFullWeightProjection:
         self.max_absolute_error = 0.0
         self.source_depths = sorted({int(key.rsplit("@ut", 1)[1]) for key, basis in bases.items()
                                      if "@ut" in key and basis.numel()})
-        for key, module in iter_full_linears(model, scope=scope):
+        selected = iter_full_linears(model, scope=scope) if linears is None else linears
+        for key, module in selected:
             basis = joint_bases.get(key) if self.joint else union_basis(bases, key)
             if basis is None:
                 continue
