@@ -79,6 +79,14 @@ def training_config(args):
     config = {key: value for (key, value) in vars(args).items() if key not in {'command', 'dry_run', 'train_only', 'resume', 'benchmark', 'algorithm'}}
     config['output_dir'] = str(args.output_dir)
     config['primary_metrics'] = primary_metrics(args.tasks)
+    for prefix, method in (('gorp_', 'gorp'), ('ella_', 'ella')):
+        if args.method != method:
+            for key in list(config):
+                if key.startswith(prefix):
+                    config.pop(key)
+    if args.basis_strategy != 'joint_overlap':
+        for key in ('overlap_pair_mode', 'overlap_coverage_floor', 'overlap_swap_fraction'):
+            config.pop(key, None)
     if getattr(args, 'gpm_max_rank', None) is None:
         config.pop('gpm_max_rank', None)
     if args.method != 'gpm':
@@ -115,10 +123,10 @@ def training_config(args):
             config.pop(key, None)
     if args.method == 'full':
         config.pop('basis_depth_mode', None)
-    if args.method != 'lora':
+    if args.method not in {'lora', 'gorp', 'ella'}:
         for key in ('lora_rank', 'lora_alpha', 'lora_dropout'):
             config.pop(key, None)
-    if args.method in {'osft', 'olora', 'ewc', 'lora', 'joint'}:
+    if args.method in {'osft', 'olora', 'ewc', 'lora', 'gorp', 'ella', 'joint'}:
         for key in (
             'basis_depth_mode',
             'route_depths',
@@ -135,7 +143,7 @@ def training_config(args):
             config['osft_retention_ratios'] = [i / len(args.tasks) for i in range(len(args.tasks))]
         elif args.method == 'olora':
             config['olora_target_modules'] = ['q_proj', 'v_proj']
-        elif args.method == 'lora':
+        elif args.method in {'lora', 'gorp', 'ella'}:
             config['lora_target_modules'] = ['q_proj', 'v_proj']
     return config
 
@@ -144,11 +152,11 @@ def parse_args(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     train = sub.add_parser('train', help='Train for fixed per-task epochs, then score on test')
     train.add_argument('--benchmark', choices=('trace', 'cl15'), help='Use the retained benchmark protocol')
-    train.add_argument('--algorithm', choices=('joint', 'local', 'full', 'lora', 'olora', 'ewc', 'osft', 'gpm', 'nscl', 'mixed'),
-                       help='Public algorithm name; joint/local use full-parameter historical projection')
+    train.add_argument('--algorithm', choices=('joint', 'cdjsp-svd', 'local', 'overlap', 'full', 'lora', 'olora', 'ewc', 'osft', 'gpm', 'nscl', 'gorp', 'ella', 'mixed'),
+                       help='Public algorithm name; cdjsp-svd uses exact cross-depth factor SVD')
     train.add_argument(
         '--method',
-        choices=('full', 'projected', 'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora', 'joint'),
+        choices=('full', 'projected', 'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora', 'gorp', 'ella', 'joint'),
         default='full',
     )
     train.add_argument(
@@ -182,6 +190,12 @@ def parse_args(argv=None):
     train.add_argument('--lora-rank', type=int, default=8)
     train.add_argument('--lora-alpha', type=float, default=32.0)
     train.add_argument('--lora-dropout', type=float, default=0.1)
+    train.add_argument('--gorp-rank', type=int, default=8)
+    train.add_argument('--gorp-projection-gap', type=int, default=20)
+    train.add_argument('--gorp-scale', type=float, default=.25)
+    train.add_argument('--gorp-energy-threshold', type=float, default=.9)
+    train.add_argument('--ella-lambda', type=float, default=5e8,
+                       help='Published LLaMA Order4 coefficient for the ELLA Hadamard alignment penalty')
     train.add_argument('--ewc-lambda', type=float, default=400.0)
     train.add_argument('--ewc-fisher-samples', type=int, default=64)
     train.add_argument('--olora-rank', type=int, default=8)
@@ -241,8 +255,8 @@ def parse_args(argv=None):
     train.add_argument('--projection-scope', choices=('all-linear', 'o-proj'), default='all-linear')
     train.add_argument(
         '--basis-depth-mode',
-        choices=('all', 'task', 'last'),
-        help='all: separate depth banks (default); last: final loop only; task: legacy routed history. Explicit --route-depths without a mode selects task for compatibility',
+        choices=('all', 'task', 'first', 'last'),
+        help='all: separate depth banks (default); first/last: fixed first/final loop only; task: legacy routed history. Explicit --route-depths without a mode selects task for compatibility',
     )
     train.add_argument(
         '--route-depths',
@@ -267,9 +281,9 @@ def parse_args(argv=None):
     train.add_argument('--basis-residual-tolerance', type=float, default=0.05)
     train.add_argument(
         '--basis-strategy',
-        choices=('append', 'joint_greedy', 'joint_local'),
+        choices=('append', 'joint_greedy', 'joint_local', 'joint_svd', 'joint_overlap', 'random_orthogonal'),
         default='append',
-        help='Joint scores all depths; Local scores source-depth gains; both select globally',
+        help='Joint/Local select historical directions; random_orthogonal replaces Joint directions with rank-matched random QR',
     )
     train.add_argument(
         '--history-rank',
@@ -277,7 +291,13 @@ def parse_args(argv=None):
         default=128,
         help='Per-depth historical spectrum rank for Joint/Local',
     )
-    train.add_argument('--basis-svd-method', choices=('exact', 'randomized'), default='randomized')
+    train.add_argument('--basis-svd-method', choices=('exact', 'randomized'), default='randomized',
+                       help='Per-depth history compression. CDJSP-SVD always solves the joint factor exactly.')
+    train.add_argument('--overlap-pair-mode', choices=('cross', 'same', 'all'), default='cross')
+    train.add_argument('--overlap-coverage-floor', type=float, default=.95,
+                       help='Minimum fraction of Joint coverage retained at EVERY old depth')
+    train.add_argument('--overlap-swap-fraction', type=float, default=.25,
+                       help='At most ceil(rank * fraction) column swaps per module at task entry')
     train.add_argument('--env-file', default='.env')
     train.add_argument('--wandb-project', default='ouro-continual-learning')
     train.add_argument('--wandb-entity')
@@ -373,16 +393,14 @@ def parse_args(argv=None):
         if cl15 and args.max_new_tokens is None and not args.max_new_tokens_by_task:
             args.max_new_tokens = 16
         if args.algorithm:
-            expected = {
-                'joint': 'projected',
-                'local': 'projected',
-                'mixed': 'joint',
-            }.get(args.algorithm, args.algorithm)
+            selectors = {'joint': 'joint_greedy', 'local': 'joint_local',
+                         'overlap': 'joint_overlap', 'cdjsp-svd': 'joint_svd'}
+            expected = 'projected' if args.algorithm in selectors else {'mixed': 'joint'}.get(args.algorithm, args.algorithm)
             if args.method not in {'full', expected}:
                 parser.error('--algorithm conflicts with the backend --method')
             args.method = expected
-            if args.algorithm in {'joint', 'local'}:
-                selector = 'joint_greedy' if args.algorithm == 'joint' else 'joint_local'
+            if args.algorithm in selectors:
+                selector = selectors[args.algorithm]
                 if args.basis_strategy not in {'append', selector}:
                     parser.error('--algorithm conflicts with --basis-strategy')
                 args.basis_strategy = selector
@@ -467,19 +485,36 @@ def parse_args(argv=None):
             parser.error('Joint upper bound requires fixed training exposure and final-only evaluation')
         if args.lora_rank <= 0 or not math.isfinite(args.lora_alpha) or args.lora_alpha <= 0 or (not 0 <= args.lora_dropout < 1):
             parser.error('Invalid sequential LoRA rank, alpha or dropout')
+        if (args.gorp_rank <= 0 or args.gorp_projection_gap <= 0 or not math.isfinite(args.gorp_scale)
+                or args.gorp_scale <= 0 or not math.isfinite(args.gorp_energy_threshold)
+                or not 0 < args.gorp_energy_threshold < 1):
+            parser.error('Invalid GORP rank, gap, scale or energy threshold')
+        if not math.isfinite(args.ella_lambda) or args.ella_lambda < 0:
+            parser.error('ELLA coefficient must be finite and nonnegative')
+        if args.method in {'gorp', 'ella'} and args.early_stopping:
+            parser.error('GORP/ELLA experiments require the fixed-epoch protocol')
         if not math.isfinite(args.ewc_lambda) or args.ewc_lambda < 0:
             parser.error('EWC lambda must be finite and nonnegative')
         args.eval_tasks = args.eval_tasks or list(args.tasks)
         args.eval_loops = args.eval_loops or args.loops
         args.learning_rate = args.learning_rate if args.learning_rate is not None else 1e-05
         args.basis_depth_mode = args.basis_depth_mode or ('task' if args.route_depths is not None else 'all')
+        if (not math.isfinite(args.overlap_coverage_floor) or not 0 < args.overlap_coverage_floor <= 1
+                or not math.isfinite(args.overlap_swap_fraction) or not 0 <= args.overlap_swap_fraction <= 1):
+            parser.error('Overlap coverage floor must be in (0,1] and swap fraction in [0,1]')
+        if args.basis_strategy == 'joint_overlap':
+            if args.method != 'projected' or args.basis_depth_mode != 'all' or args.loops < 2:
+                parser.error('Overlap selection requires projected, all depths, and at least two loops')
+        elif (args.overlap_pair_mode != 'cross' or args.overlap_coverage_floor != .95
+              or args.overlap_swap_fraction != .25):
+            parser.error('Overlap options require --algorithm overlap or --basis-strategy joint_overlap')
         if args.method == 'gpm' and (args.basis_depth_mode != 'all' or args.route_depths is not None or args.basis_strategy != 'append'):
             parser.error('GPM requires pooled all-depth activations, append memory, and no additional update projection')
         if args.method == 'nscl' and (args.basis_depth_mode != 'all' or args.route_depths is not None or args.basis_strategy != 'append'):
             parser.error('NSCL requires pooled all-depth activations and its own optimizer update rule')
         if args.basis_strategy != 'append':
             if args.method != 'projected' or args.basis_depth_mode == 'task' or args.route_depths is not None:
-                parser.error('Joint basis strategies require projected with all or last depths and no task routes')
+                parser.error('Joint basis strategies require projected with all, first, or last depths and no task routes')
         if (args.basis_depth_mode == 'task' or args.method == 'full') and args.route_depths is None:
             args.route_depths = [ROUTE_DEPTHS[TASKS.index(t)] if t in TASKS else 0 for t in args.tasks]
         args.eval_seen_only = True

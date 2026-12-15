@@ -219,7 +219,10 @@ def plan(run, repository):
     if recovery.is_dir() and summary.get('training_status') == 'complete':
         # Only known task optimizer states; unrelated files are preserved.
         for task in summary['config']['tasks']:
-            for suffix in ('.pt', '.tmp'):
+            suffixes = ('.pt', '.tmp')
+            if summary['config'].get('basis_strategy') == 'joint_overlap':
+                suffixes += ('.overlap.pt', '.overlap.tmp')
+            for suffix in suffixes:
                 path = recovery / (task + suffix)
                 if path.exists() or path.is_symlink():
                     targets.append(path)

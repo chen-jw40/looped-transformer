@@ -181,10 +181,10 @@ class GPMBasisStore:
 
 class GPMGradientProjection:
     """Project G, then let AdamW act normally; do not constrain its weight step."""
-    def __init__(self,model,bases,scope='all-linear'):
+    def __init__(self,model,bases,scope='all-linear',*,linears=None):
         self.constraints=[];self.steps=0
         self.max_relative_error=0.;self.max_absolute_error=0.
-        for key,module in iter_full_linears(model,scope):
+        for key,module in (iter_full_linears(model,scope) if linears is None else linears):
             if key not in bases or not bases[key].numel():continue
             q=bases[key].to(device=module.weight.device,dtype=torch.float32)
             if module.weight.dtype!=torch.float32 or q.shape[0]!=module.weight.shape[1]:

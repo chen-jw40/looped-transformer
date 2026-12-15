@@ -114,7 +114,7 @@ class OSFTLinear(nn.Module):
 class StageOSFT:
     """Install for one task, project around AdamW steps, then export dense weights."""
 
-    def __init__(self, model, stage, total_tasks, tolerance=1e-4):
+    def __init__(self, model, stage, total_tasks, tolerance=1e-4, *, linears=None):
         self.model, self.stage, self.total_tasks = model, stage, total_tasks
         self.ratio = retention_ratio(stage, total_tasks)
         self.tolerance = tolerance
@@ -124,7 +124,7 @@ class StageOSFT:
         self.materialized = False
         started = time.perf_counter()
         # Keep names only, so old dense modules are released incrementally.
-        names = [name for name, _ in target_linears(model)]
+        names = [name for name, _ in (target_linears(model) if linears is None else linears)]
         if not names:
             raise ValueError("OSFT found no attention/MLP linear weights")
         target_ids = {id(model.get_submodule(name).weight) for name in names}
@@ -197,3 +197,9 @@ class StageOSFT:
             setattr(self.model.get_submodule(parent_name), child, module.to_linear())
         self.modules.clear()
         self.materialized = True
+
+    def state_dict(self):
+        return dict(steps=self.steps)
+
+    def load_state_dict(self, state):
+        self.steps = state['steps']

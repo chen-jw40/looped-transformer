@@ -11,7 +11,7 @@ def resume_plan(args):
     root = args.output_dir
     if root.resolve().is_relative_to(Path("result").resolve()):
         raise ValueError("Training recovery must write outside result/")
-    if args.method not in {"full", "projected", "gpm", "nscl", "osft", "olora", "ewc", "lora"}:
+    if args.method not in {"full", "projected", "gpm", "nscl", "osft", "olora", "ewc", "lora", "gorp", "ella"}:
         raise ValueError("Unsupported continual-training recovery method")
     summary = json.loads((root / "summary.json").read_text())
     expected = training_config(args)
@@ -57,11 +57,11 @@ def resume_plan(args):
             basis = root / "bases" / f"{index:02d}_after_{task}.pt"
             if not basis.is_file() or not basis.stat().st_size:
                 raise FileNotFoundError(basis)
-        if args.method in {"nscl", "osft", "olora", "ewc", "lora"}:
+        if args.method in {"nscl", "osft", "olora", "ewc", "lora", "gorp", "ella"} or args.basis_strategy == 'joint_overlap':
             continuation = root / "continuation" / f"{index:02d}_after_{task}.pt"
             if not continuation.is_file():
                 raise FileNotFoundError(continuation)
-        if args.method in {"olora", "lora", "ewc"}:
+        if args.method in {"olora", "lora", "ewc", "gorp", "ella"}:
             folder = "ewc" if args.method == "ewc" else "adapters"
             history = root / folder / f"{index:02d}_after_{task}.pt"
             if not history.is_file():

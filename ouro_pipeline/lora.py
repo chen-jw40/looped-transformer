@@ -8,8 +8,8 @@ REFERENCE_URL = "https://github.com/microsoft/LoRA"
 
 
 class ContinualLoRA(ContinualOLoRA):
-    def __init__(self, model, rank=8, alpha=32., dropout=.1):
-        super().__init__(model, rank, alpha, dropout, orthogonality_weight=0., norm_weight=0.)
+    def __init__(self, model, rank=8, alpha=32., dropout=.1, *, targets=None):
+        super().__init__(model, rank, alpha, dropout, orthogonality_weight=0., norm_weight=0., targets=targets)
 
     def begin_task(self, stage):
         if stage != self.stage + int(self.consolidated):

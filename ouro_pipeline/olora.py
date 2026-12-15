@@ -87,12 +87,12 @@ class OLoRALinear(nn.Module):
 
 class ContinualOLoRA:
     def __init__(self, model, rank=8, alpha=32.0, dropout=0.1,
-                 orthogonality_weight=0.5, norm_weight=0.0):
+                 orthogonality_weight=0.5, norm_weight=0.0, *, targets=None):
         if any(not math.isfinite(v) or v < 0 for v in (orthogonality_weight, norm_weight)):
             raise ValueError("O-LoRA loss coefficients must be finite and nonnegative")
         self.model = model
         self.orthogonality_weight, self.norm_weight = orthogonality_weight, norm_weight
-        targets = [(name, module) for name, module in model.named_modules()
+        targets = targets if targets is not None else [(name, module) for name, module in model.named_modules()
                    if isinstance(module, nn.Linear)
                    and any(name.endswith("." + suffix) for suffix in TARGET_SUFFIXES)]
         if not targets:

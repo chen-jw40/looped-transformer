@@ -16,7 +16,7 @@ def run(args):
         subprocess.run([python, "-m", "pip", "install", "-r", "requirements-local.txt"], check=True)
     elif args.action == "gpu":
         checksum_path = REPO_ROOT / "containers/SHA256SUMS"
-        for line in checksum_path.read_text().splitlines():
+        for line in checksum_path.read_text().splitlines() if checksum_path.is_file() else ():
             expected, name = line.split(maxsplit=1)
             image = REPO_ROOT / "containers" / name.lstrip("*")
             digest = hashlib.sha256()

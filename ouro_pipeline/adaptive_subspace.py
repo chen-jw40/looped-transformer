@@ -8,7 +8,9 @@ from __future__ import annotations
 from pathlib import Path
 import time
 import torch
-SELECTORS = {'joint_greedy', 'joint_local'}
+SELECTORS = {'joint_greedy', 'joint_local', 'joint_svd'}
+# Absolute cutoff on squared singular values of the full-trace-normalized factor.
+JOINT_SVD_ENERGY_EPS = 1e-12
 
 def _svd(factor, rank, method):
     rank = min(rank, *factor.shape)
@@ -43,19 +45,31 @@ def update_history(previous, x, history_rank, method='randomized'):
     trace = 1.0 if previous is None else ((count - 1) * previous['full_trace'] + 1.0) / count
     return {'basis': u.cpu(), 'eigenvalues': s.square().cpu(), 'full_trace': trace, 'task_count': count}
 
-@torch.no_grad()
-def allocate_joint(histories, rank_budget, selector='joint_greedy', device='cpu', method='randomized'):
-    if not histories or rank_budget <= 0 or selector not in SELECTORS:
-        raise ValueError('Expected histories, a positive budget and a joint selector')
-    directions = [h['basis'].to(device=device, dtype=torch.float32) for h in histories]
+def _factor_svd_basis(directions, weights, budget):
+    """Recover the leading left singular space from the weighted factor Gram."""
+    # Form B and its Gram in FP64 so roundoff in redundant depth factors
+    # stays below the energy cutoff. Only the final basis persists in FP32.
+    factor = torch.cat(directions, dim=1) * weights.sqrt()
+    energies, right = torch.linalg.eigh(factor.T @ factor)  # ascending order
+    rank = min(budget, int((energies > JOINT_SVD_ENERGY_EPS).sum()))
+    split = energies.numel() - rank
+    leading = energies[split:].flip((0,))
+    left = (factor @ right[:, split:].flip((1,))) * leading.rsqrt()
+    q = torch.linalg.qr(left.float(), mode='reduced').Q.contiguous()
+    return q, {
+        'source_counts': None,  # Singular vectors can mix several depths.
+        'optimal_coverage': float(leading.sum()),
+        'tail_energy': float(energies[:split].clamp_min(0).sum()),
+        'energy_epsilon': JOINT_SVD_ENERGY_EPS,
+    }
+
+def _greedy_basis(directions, weights, budget, selector):
     a = torch.cat(directions, dim=1)
-    weights = torch.cat([h['eigenvalues'].to(device) / (len(histories) * max(h['full_trace'], 1e-30)) for h in histories])
-    budget = min(rank_budget, a.shape[0], a.shape[1])
     gram = a.T @ a
     q = a.new_empty((a.shape[0], 0))
-    available = torch.ones(a.shape[1], dtype=torch.bool, device=device)
+    available = torch.ones(a.shape[1], dtype=torch.bool, device=a.device)
     origins = [k for (k, u) in enumerate(directions) for _ in range(u.shape[1])]
-    source_counts = [0] * len(histories)
+    source_counts = [0] * len(directions)
     if selector == 'joint_local':
         depth_slices = []
         start = 0
@@ -89,16 +103,32 @@ def allocate_joint(histories, rank_budget, selector='joint_greedy', device='cpu'
         source_counts[origins[index]] += 1
         b = a.T @ v
         gram -= torch.outer(b, b)
-    coverage = [float(((u.T @ q).square().sum(1) * h['eigenvalues'].to(device)).sum() / max(h['full_trace'], 1e-30)) for (u, h) in zip(directions, histories)]
-    details = {
-        'source_counts': source_counts,
-        'coverage': coverage,
-        'joint_coverage': sum(coverage) / len(coverage),
-        'new_rank': q.shape[1],
-    }
+    details = {'source_counts': source_counts}
     if selector == 'joint_local':
         details['selection_gain_scope'] = 'source_depth_only'
-    return (q.cpu(), details)
+    return q, details
+
+@torch.no_grad()
+def allocate_joint(histories, rank_budget, selector='joint_greedy', device='cpu', method='randomized'):
+    if not histories or rank_budget <= 0 or selector not in SELECTORS:
+        raise ValueError('Expected histories, a positive budget and a joint selector')
+    exact_joint = selector == 'joint_svd'
+    directions = [h['basis'].to(device=device, dtype=torch.float64 if exact_joint else torch.float32)
+                  for h in histories]
+    # Normalize by the pre-compression full trace, even when truncation discarded energy.
+    dtype = torch.float64 if exact_joint else None
+    weights = torch.cat([h['eigenvalues'].to(device=device, dtype=dtype) /
+                         (len(histories) * max(h['full_trace'], 1e-30)) for h in histories])
+    budget = min(rank_budget, directions[0].shape[0], weights.numel())
+    if exact_joint:
+        q, details = _factor_svd_basis(directions, weights, budget)
+    else:
+        q, details = _greedy_basis(directions, weights, budget, selector)
+    frame = q.to(directions[0].dtype)
+    coverage = [float(((u.T @ frame).square().sum(1) * h['eigenvalues'].to(device)).sum() /
+                      max(h['full_trace'], 1e-30)) for u, h in zip(directions, histories)]
+    details.update(coverage=coverage, joint_coverage=sum(coverage) / len(coverage), new_rank=q.shape[1])
+    return q.cpu(), details
 
 class AdaptiveBasisStore:
 

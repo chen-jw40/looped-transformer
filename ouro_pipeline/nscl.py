@@ -10,7 +10,10 @@ Compact null or protected bases implement exactly the same dense projector.
 from __future__ import annotations
 
 import math
+import mmap
+import os
 from pathlib import Path
+import tempfile
 
 import torch
 from torch.optim import Optimizer
@@ -114,6 +117,19 @@ def project_update(update, basis, representation, null_rank):
     return result / math.sqrt(null_rank)
 
 
+def _file_backed_covariance(covariance, directory):
+    # Each finished module can be paged out while later matrices are built.
+    # TemporaryFile unlinks the scratch file, including on worker termination.
+    with tempfile.TemporaryFile(dir=directory) as scratch:
+        scratch.truncate(covariance.numel() * covariance.element_size())
+        mapping = mmap.mmap(scratch.fileno(), 0, access=mmap.ACCESS_WRITE)
+    mapped = torch.frombuffer(mapping, dtype=covariance.dtype).view(covariance.shape)
+    mapped.copy_(covariance)
+    mapping.flush()
+    mapping.madvise(mmap.MADV_DONTNEED)
+    return mapped
+
+
 class NSCLBasisStore:
     def __init__(self, alpha=10., protection_rank=None):
         _validate_options(alpha, protection_rank)
@@ -123,7 +139,7 @@ class NSCLBasisStore:
         self.task_count = 0
 
     @torch.no_grad()
-    def update(self, activations, device="cpu"):
+    def update(self, activations, device="cpu", *, covariance_dir=None):
         grouped = {}
         for key, rows in sorted(activations.items()):
             module, depth = key.rsplit("@ut", 1)
@@ -148,7 +164,10 @@ class NSCLBasisStore:
             covariance.div_(old_count + count)
             basis, representation, null_rank, details = select_projection(
                 covariance, self.alpha, self.protection_rank)
-            covariances[module] = covariance.cpu()
+            if covariance_dir is None:
+                covariances[module] = covariance.cpu()
+            else:
+                covariances[module] = _file_backed_covariance(covariance, covariance_dir)
             counts[module] = old_count + count
             bases[module], representations[module], null_ranks[module] = basis, representation, null_rank
             reports.append(dict(layer=module, source_depths=[d for d, _ in entries],
@@ -171,14 +190,24 @@ class NSCLBasisStore:
     def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(dict(format_version="adam_nscl_v1", alpha=self.alpha,
+        state = dict(format_version="adam_nscl_v1", alpha=self.alpha,
             protection_rank=self.protection_rank, task_count=self.task_count,
             covariances=self.covariances, counts=self.counts, bases=self.bases,
-            representations=self.representations, null_ranks=self.null_ranks), path)
+            representations=self.representations, null_ranks=self.null_ranks)
+        # Write through a file path so PyTorch streams tensor storage directly.
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".pending",
+                                         delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                torch.save(state, temporary)
+                os.fsync(pending.fileno())
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     @classmethod
-    def load(cls, path):
-        state = torch.load(path, map_location="cpu", weights_only=True)
+    def load(cls, path, *, mmap=False):
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
         if state.get("format_version") != "adam_nscl_v1":
             raise ValueError("Invalid Adam-NSCL state")
         store = cls(state["alpha"], state["protection_rank"])

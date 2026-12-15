@@ -1,177 +1,99 @@
-# Ouro 持续学习
+# Looped Transformer 持续学习实验
 
-使用 Ouro-1.4B 运行 TRACE 八任务和 CL15 十五任务。统一入口为
-`scripts/experiment.py`；训练、完整 test 评估和中断恢复共用同一套实现。
+从项目根目录运行。Ouro 使用 TRACE 八任务或 CL15 十五任务。Dory 使用 SuperNI 五任务，Huginn 使用 SuperNI 十五任务。每个命令运行一个方法、一个 seed。顺序方法在每个阶段评估所有已学任务，联合训练参考只评估最终模型。
 
-保留 Joint、Local、Full、LoRA、O-LoRA、EWC、OSFT、GPM、Adam-NSCL，
-以及所有任务同时可见的混合训练参考。实验专用启动器、smoke 和探索分支已移除。
+## Ouro 环境与数据
 
-## 环境与数据
-
-需要 Python 3.10+、Apptainer、支持 BF16 的 CUDA GPU。当前容器为 ARM64：
-
-- `containers/nvidia-pytorch-25.01-py3.sif`：训练；SHA256 见 `containers/SHA256SUMS`。
-- `containers/nvidia-vllm-26.02-py3.sif`：评估，包含原生 Ouro 支持。
-
-容器文件、模型和数据不纳入 Git。先准备上述容器，再从项目根目录执行：
+Linux、Python 3.10+、支持 BF16 的 NVIDIA GPU。训练用 FP32 权重和 AdamW 状态、BF16 前向和反传。Ouro 训练与 vLLM 评估分别使用自己的 Python 环境。可用 Apptainer 复现原环境，镜像选用目标机器的 CPU 架构。
 
 ```bash
+mkdir -p containers
+apptainer pull containers/nvidia-pytorch-25.01-py3.sif docker://nvcr.io/nvidia/pytorch:25.01-py3
+apptainer pull containers/nvidia-vllm-26.02-py3.sif docker://nvcr.io/nvidia/vllm:26.02-py3
 python3 scripts/experiment.py setup cpu
 python3 scripts/experiment.py setup assets
 python3 scripts/experiment.py setup data
+python3 scripts/experiment.py prepare-cl15
 python3 scripts/experiment.py setup gpu
 ```
 
-`assets` 下载固定版本 Ouro-1.4B、TRACE 和 O-LoRA 源数据，并应用本项目保留的
-Transformers 4.55 cache 兼容修复；`data` 准备 TRACE；`gpu` 建立训练环境和评估指标依赖。
-训练权重保持 FP32，前向/反向采用 BF16 autocast，关闭 TF32，使用 gradient checkpointing。
+`setup assets` 下载固定版本的 Ouro、TRACE 和 O-LoRA，并应用 Ouro 的 Transformers cache 兼容修复。`setup data` 下载 TRACE 发布数据，`prepare-cl15` 转换 O-LoRA 数据。迁移已有输入时，可直接复制已修复的 `models/Ouro-1.4B/`、`data/TRACE/` 和 `runs/cl15_data/data/` 到相同的相对位置。
 
-CL15 使用 O-LoRA 发布数据、Order 4。首次运行前转换一次：
+使用已有 CUDA Python 环境时，训练环境安装与驱动匹配的 PyTorch 和 `pip install -r requirements-ouro.txt`。评估环境使用支持原生 `OuroForCausalLM` 的 vLLM，参考镜像中的版本为 `0.15.1+befbc472`，另需 `nltk==3.9.1 rouge==1.0.1 fuzzywuzzy==0.18.0 sacrebleu==2.5.1`。指定两个解释器后，入口会直接启动对应进程。
 
 ```bash
-python3 scripts/experiment.py prepare-cl15
+export OURO_TRAIN_PYTHON=/absolute/path/to/training/bin/python
+export OURO_VLLM_PYTHON=/absolute/path/to/vllm/bin/python
 ```
 
-默认从 `external/O-LoRA/CL_Benchmark/` 读取，输出到 `runs/cl15_data/data/`。
-可用 `--source` 和 `--output-dir` 修改路径，训练时相应传入 `--data-root`。
-保留原始任务指令、标签与来源哈希，排除 MNLI dev/test 的无标签 `-` 记录。
-发布数据的 dev/test 相同，因此默认关闭早停，评估集不参与模型选择。
-
-## 直接运行
-
-默认包含全部训练阶段和各阶段所有已学任务的完整 test，不需要实验目录模板、
-冻结脚本或预先执行 smoke。每次训练使用新的输出目录：
+## Ouro 训练、评估与恢复
 
 ```bash
-python3 scripts/experiment.py train --benchmark trace --algorithm joint --output-dir runs/trace_joint_seed42
-python3 scripts/experiment.py train --benchmark trace --algorithm local --output-dir runs/trace_local_seed42
-python3 scripts/experiment.py train --benchmark cl15 --algorithm joint --output-dir runs/cl15_joint_seed42
-python3 scripts/experiment.py train --benchmark cl15 --algorithm local --output-dir runs/cl15_local_seed42
+python3 scripts/experiment.py train --benchmark cl15 --algorithm cdjsp-svd \
+  --basis-max-rank 128 --history-rank 128 --seed 42 --output-dir runs/cl15_svd_42
 ```
 
-将 `--algorithm` 替换为下表名称即可运行 baseline：
-
-| 名称 | 实现 |
+| 方法 | 训练参数 |
 |---|---|
-| `joint` | 全深度历史谱；候选方向的收益计算覆盖全部深度；AdamW 后施加权重约束 |
-| `local` | 同样的全局候选选择和正交化；收益仅来自候选的来源深度 |
-| `full` | 无约束全参数顺序微调 |
-| `lora` | q/v 上同一套 rank8 adapter，跨任务连续更新 |
-| `olora` | 每任务新增 rank8 q/v adapter，冻结历史 adapter，输入侧重叠惩罚 |
-| `ewc` | 多任务对角 empirical Fisher；默认 λ=400、每任务64条训练样本 |
-| `osft` | 每任务权重 SVD，保护比例 `(stage-1)/任务数` |
-| `gpm` | 合并各 loop 激活，追加式历史基，AdamW 前投影梯度 |
-| `nscl` | FP64 历史协方差，投影 Adam 候选更新，默认沿用 AdamW decay |
-| `mixed` | 全任务训练数据混合、匹配样本曝光量，仅评估最终模型 |
+| CDJSP-SVD | `--algorithm cdjsp-svd` |
+| CDJSP-Greedy、Local、跨深度重叠选基 | `--algorithm joint`、`local`、`overlap` |
+| 可更新的 First、Last | `--algorithm joint --basis-depth-mode first` 或 `last` |
+| 旧追加式 First、Last、全深度 | `--method projected --basis-strategy append --basis-depth-mode first`、`last` 或 `all` |
+| 秩匹配的随机正交保护基 | `--method projected --basis-strategy random_orthogonal` |
+| SeqFT（顺序全参数微调）、LoRA、O-LoRA、EWC、OSFT、GORP、ELLA | `--algorithm full`、`lora`、`olora`、`ewc`、`osft`、`gorp`、`ella` |
+| GPM、Adam-NSCL | `--algorithm gpm`、`--algorithm nscl`，固定秩对照分别加 `--gpm-max-rank 128`、`--nscl-protection-rank 128` |
+| MTL（离线联合训练参考） | `--algorithm mixed` |
 
-示例：
+CDJSP-SVD 沿用每个深度的任务等权、全迹归一化历史。对每个物理线性层拼接因子 `U_k sqrt(Λ_k / (K τ_k))`，在 FP64 中对因子 Gram 矩阵做特征分解，保留最大的、平方奇异值严格大于 `1e-12` 的至多 R 个方向，再以 FP32 QR 正交化。`--basis-svd-method` 控制每个深度的历史压缩。共享选基对已经压缩的因子求精确解。每层记录实际覆盖率、谱最优覆盖率和剩余尾能量。
 
-```bash
-python3 scripts/experiment.py train --benchmark cl15 --algorithm gpm --gpm-max-rank 128 --output-dir runs/cl15_gpm128_seed42
-python3 scripts/experiment.py train --benchmark trace --algorithm nscl --nscl-protection-rank 128 --output-dir runs/trace_nscl128_seed42
-python3 scripts/experiment.py train --benchmark trace --algorithm olora --seed 43 --output-dir runs/trace_olora_seed43
+`--benchmark trace` 切换到 TRACE。CL15 默认 Order 4。Order 5 和 Order 6 可在同一训练命令上分别追加下列任务顺序。
+
+```text
+--tasks MultiRC BoolQA WiC MNLI CB COPA QQP RTE IMDB SST-2 dbpedia agnews yelp amazon yahoo
+--tasks yelp amazon MNLI CB COPA QQP RTE IMDB SST-2 dbpedia agnews yahoo MultiRC BoolQA WiC
 ```
 
-GPM 不传 `--gpm-max-rank` 时使用 energy95，保护 rank 可增长。
-NSCL 不传 `--nscl-protection-rank` 时使用原始谱阈值；`--nscl-decay-mode coupled`
-切换到发布实现的 Adam L2 decay。固定 rank 是预算适配，不能与原始不限 rank 版本混同。
+`--dry-run` 显示解析后的配置。`--train-only` 单独训练，之后用 `python3 scripts/experiment.py evaluate --run-dir runs/cl15_svd_42` 评估。要保存优化器恢复状态，在训练前设置 `OURO_RECOVERY_ENABLED=1`，然后用原配置、原输出目录及 `--resume` 接续。使用 `runs/` 下的独立输出目录以支持完整测试后的权重保留。预测位于 `predictions/`，得分及训练配置位于 `summary.json`。
 
-Joint/Local 默认 `--basis-max-rank 128 --history-rank 128`，校准64条训练样本，
-每次采样16个 token，每模块每深度最多1024个向量。改变保护 rank 时显式设置：
+## Dory 与 Huginn 的 SuperNI 实验
 
-```bash
-python3 scripts/experiment.py train --benchmark trace --algorithm joint --basis-max-rank 32 --history-rank 128 --output-dir runs/trace_joint32_seed42
+两者都使用 SAPT 发布的 SuperNI 划分。数据准备和训练使用同一模型的分词器。Huginn 使用上述训练依赖、本地 Huginn-0125 模型和 8 次完整循环。Dory 使用独立的 CUDA PyTorch 环境、Transformers 5.24.1、NLTK、absl-py 和 six，运行 4 次完整循环。原实验使用的模型版本如下。
+
+| 模型仓库 | revision |
+|---|---|
+| `tomg-group-umd/huginn-0125` | `bb6621b65e90b6a4b9b29ef88dc83866d450470c` |
+| `nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16` | `ee517dd388a9b348890ae1e00dacc5eb4d0c750d` |
+
+在 Dory 专用虚拟环境里安装 `pip install transformers==5.24.1 accelerate nltk==3.9.1 absl-py six`。下列一次性修复将固定版本 Dory 的 L2Norm 标量属性统一为 `eps`，用于复现训练环境。脚本先校验原文件或已修复文件的哈希。
+
+```python
+from hashlib import sha256
+from importlib.util import find_spec
+from pathlib import Path
+
+path = Path(find_spec("transformers.models.dory.modeling_dory").origin)
+original = path.read_bytes()
+updated = original.replace(b"self.variance_epsilon", b"self.eps")
+assert sha256(original).hexdigest() in {
+    "4b17084639cb15565468691ee1ae0b6ee9720bf89fe39e904e0e04d4e4679c34",
+    "c1662e0403db8ed3df38b28c66ae49a8e8fd241f8925f119bc3b26eff6a9cb0a",
+}
+assert sha256(updated).hexdigest() == "c1662e0403db8ed3df38b28c66ae49a8e8fd241f8925f119bc3b26eff6a9cb0a"
+if updated != original:
+    path.write_bytes(updated)
 ```
 
-`--method` 保留底层兼容接口：`projected + --basis-strategy joint_greedy/joint_local`
-对应 Joint/Local；旧 `--method joint` 对应混合训练。新命令统一使用 `--algorithm`。
-
-## 默认训练协议
-
-公共设置：Ouro-1.4B、K=4、lr=1e-5、micro batch=8、gradient accumulation=16，
-有效 batch=128；关闭 early stopping；任务之间重置 optimizer。
-
-| 设置 | TRACE | CL15 |
-|---|---|---|
-| 训练样本 | 每任务最多5000条 | 完整发布训练集，共55,650条 |
-| epoch | 3/3/5/5/5/7/5/7 | 每任务2 |
-| max length | 4096 | 512 |
-| weight decay | 0 | 0.01 |
-| 最终 test 样本 | 7,794 | 70,730 |
-| 顺序训练阶段 test 项数 | 36 | 120 |
-| 生成上限 | 按任务设置 | 16 tokens |
-
-TRACE 顺序：FOMC → ScienceQA → NumGLUE-cm → NumGLUE-ds → C-STANCE → MeetingBank → Py150 → 20Minuten。
-CL15 顺序：MNLI → CB → WiC → COPA → QQP → BoolQA → RTE → IMDB → yelp → amazon → SST-2 → dbpedia → agnews → MultiRC → yahoo。
-
-`--epochs`、`--epochs-by-task TASK=N` 可覆盖 epoch；`--train-limit all` 使用完整训练集。
-改变这些设置会形成不同实验协议。所有选项可通过 `train --help` 查看；预览不会启动容器或创建目录：
+以下示例在 Dory 环境中准备五任务数据并运行 CDJSP-SVD。Huginn 在自己的环境中将 `--family` 设为 `huginn`，并替换模型路径及输入、输出目录。
 
 ```bash
-python3 scripts/experiment.py train --benchmark cl15 --algorithm local --output-dir runs/preview --dry-run
+git clone https://github.com/circle-hit/SAPT.git external/SAPT
+git -C external/SAPT checkout --detach 52a52b920324c656bdb6dac08e43dc600ba22f21
+hf download nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 \
+  --revision ee517dd388a9b348890ae1e00dacc5eb4d0c750d --local-dir models/Dory
+python -m scripts.superni prepare --family dory --model models/Dory \
+  --source external/SAPT/CL_Benchmark/SuperNI --output-dir data/dory-superni5
+python -m scripts.superni train --inputs data/dory-superni5 --model models/Dory \
+  --method cdjsp-svd --seed 42 --output-dir runs/dory_svd_42
 ```
 
-## PBS
-
-只保留通用训练、评估两个 PBS。修改文件顶部队列、项目组、节点和 walltime 以适配集群：
-
-```bash
-qsub -v ALGORITHM=joint,BENCHMARK=trace,SEED=42,RUN_DIR=runs/trace_joint_seed42 pbs/train.pbs
-qsub -v ALGORITHM=local,BENCHMARK=cl15,SEED=42,RUN_DIR=runs/cl15_local_seed42 pbs/train.pbs
-qsub -v ALGORITHM=gpm,BENCHMARK=cl15,GPM_RANK=128,RUN_DIR=runs/cl15_gpm128_seed42 pbs/train.pbs
-qsub -v ALGORITHM=nscl,BENCHMARK=trace,NSCL_RANK=128,RUN_DIR=runs/trace_nscl128_seed42 pbs/train.pbs
-```
-
-`RANK` 和 `HISTORY_RANK` 分别设置 Joint/Local 保护和历史 rank。其他参数在
-`pbs/train.pbs` 的 `CONFIG` 修改。seed42–46 分别使用独立目录提交即可，无专用五 seed 启动器。
-登录节点预览：
-
-```bash
-PBS_DRY_RUN=1 ALGORITHM=joint BENCHMARK=cl15 RUN_DIR=runs/preview bash pbs/train.pbs
-```
-
-## 续跑与评估
-
-PBS 默认开启 optimizer 恢复；直接 CLI 使用 `OURO_RECOVERY_ENABLED=1` 开启。
-恢复状态包含模型、optimizer、RNG、数据顺序和方法状态。使用相同命令与目录，加 `--resume`：
-
-```bash
-OURO_RECOVERY_ENABLED=1 python3 scripts/experiment.py train --benchmark trace --algorithm joint --output-dir runs/trace_joint_seed42 --resume
-qsub -v ALGORITHM=joint,BENCHMARK=trace,RUN_DIR=runs/trace_joint_seed42,RESUME=1 pbs/train.pbs
-```
-
-配置和数据来源必须一致。恢复不会自动提交作业。
-训练默认接续完整评估；`--train-only` 可将两步分开：
-
-```bash
-python3 scripts/experiment.py evaluate --run-dir runs/trace_joint_seed42
-qsub -v RUN_DIR=runs/trace_joint_seed42 pbs/evaluate.pbs
-```
-
-评估可从已保存预测继续。改变 split 或生成参数时必须使用独立 `--output-dir`。
-全部规定的 test 完成后，自动只保留最终模型和最终方法状态，保留预测、指标、日志、配置和清理清单；
-未完成评估的权重和有效恢复断点保留。历史阶段权重清理后，已有阶段指标仍可用于 BWT。
-
-## 输出与验证
-
-每个 run 的 `summary.json` 包含配置、训练状态、阶段 test、得分矩阵、遗忘和来源哈希；
-`predictions/` 保存原始预测。accuracy/ROUGE 乘100后与 similarity/SARI 计算任务宏平均。
-汇总任意已完成运行：
-
-```bash
-python3 scripts/experiment.py summarize --runs runs/trace_joint_seed42 runs/trace_joint_seed43 --output-dir reports/joint_summary
-```
-
-输出 `statistics.json` 和 `scores.csv`，保留逐 seed 来源、配置、样本数及完成状态，
-使用样本标准差 `ddof=1`。不同算法、rank、训练协议或数据哈希分组统计；未完成的 test 拒绝汇总。
-混合训练是全任务可见的参考，不能视为持续学习算法或数学上界。
-
-```bash
-.venv-ouro/bin/python -m pytest -q tests
-```
-
-测试保留算法数值约束、基构建、真实小型 Ouro 的多任务训练与恢复、评估和 checkpoint 清理。
-真实 Ouro 集成测试需要已下载的模型源码；缺失时会明确跳过。
-
-项目代码位于 `ouro_pipeline/`，通用命令支持位于 `scripts/`，集群模板位于 `pbs/`。
-`runs/`、`reports/`、模型和数据均不纳入 Git。`result/` 的写入需用户明确授权，规则见 `AGENTS.md`。
+Dory 与 Huginn 均支持 `seqft`、`joint`（贪心）、`cdjsp-svd`、`local`、`random`、`first`、`last`、`gpm`、`nscl`、`lora`。Dory 另支持 `mtl`，Huginn 另支持 `ewc`、`osft`、`olora`、`gorp`、`ella`。SuperNI 上的 First 和 Last 使用其原始追加式协议。完整准备目录可整体迁移，在新机器用 `--inputs` 指向该目录并指定相应模型。已开始的 SuperNI run 校验原始配置，恢复时需维持路径一致，再执行同一条训练命令。

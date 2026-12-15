@@ -7,3 +7,5 @@ rouge==1.0.1
 fuzzywuzzy==0.18.0
 sacrebleu==2.5.1
 wandb
+absl-py
+six

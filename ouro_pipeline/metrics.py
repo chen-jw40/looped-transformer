@@ -167,6 +167,18 @@ def evaluate_task(
         accuracy = sum(p == r and p != "" for p, r in zip(pred_answers, ref_answers)) / max(1, len(references))
         format_failures = sum(not answer for answer in pred_answers)
         extra_metrics = {}
+    elif task in CL15_TASKS:
+        # Match the existing CL15 paper_metrics protocol. Label capitalization
+        # can drift between tasks (e.g. IMDB Good -> good) without changing the
+        # answer. Preserve the old case-sensitive score for provenance.
+        pred_answers = [text.strip().lower() for text in predictions]
+        ref_answers = [text.strip().lower() for text in references]
+        accuracy = sum(p == r and p != "" for p, r in zip(pred_answers, ref_answers)) / max(1, len(references))
+        format_failures = sum(not answer for answer in pred_answers)
+        extra_metrics = {
+            "strict_accuracy": sum(p.strip() == r.strip() and p.strip() != "" for p, r in zip(predictions, references)) / max(1, len(references)),
+            "format_failure_definition": "empty outputs only; not an invalid-label count",
+        }
     else:
         accuracy = sum(p.strip() == r.strip() and p.strip() != "" for p, r in zip(predictions, references)) / max(1, len(references))
         format_failures = sum(not text.strip() for text in predictions)
@@ -180,6 +192,6 @@ def evaluate_task(
             "MeetingBank": "TRACE BLEU/ROUGE",
             "20Minuten": "TRACE BLEU/ROUGE/SARI (13a tokenization)",
             "Py150": "TRACE literal-normalized fuzzy similarity",
-        }.get(task, "CL15 label exact match" if task in CL15_TASKS else "TRACE strict exact match"),
+        }.get(task, "CL15 strip + lower label exact match" if task in CL15_TASKS else "TRACE strict exact match"),
         **extra_metrics,
     }

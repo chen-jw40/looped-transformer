@@ -1,4 +1,4 @@
-"""Python-only launching of the pinned training and vLLM containers."""
+"""Launch isolated training and evaluation interpreters or Apptainer images."""
 from __future__ import annotations
 
 import os
@@ -13,26 +13,6 @@ CODE_ROOT = Path(__file__).resolve().parents[1]
 
 def apptainer_executable():
     executable = shutil.which("apptainer")
-    if executable:
-        return executable
-    site_executable = Path("/work/opt/local/aarch64/cores/apptainer/1.3.5/bin/apptainer")
-    if site_executable.is_file() and os.access(site_executable, os.X_OK):
-        return str(site_executable)
-    # pbsdsh starts non-login shells, without the site's module initialization.
-    modulecmd = shutil.which("modulecmd")
-    if modulecmd:
-        env = dict(os.environ)
-        modulepaths = env.get("MODULEPATH", "").split(os.pathsep)
-        site_modules = "/work/opt/local/modules/modulefiles/LNG/util"
-        if Path(site_modules).is_dir() and site_modules not in modulepaths:
-            modulepaths.append(site_modules)
-        env["MODULEPATH"] = os.pathsep.join(filter(None, modulepaths))
-        result = subprocess.run([modulecmd, "python", "load", "apptainer/1.3.5"],
-                                env=env, capture_output=True, text=True)
-        if result.returncode:
-            raise RuntimeError(f"Cannot load apptainer/1.3.5: {result.stderr.strip()}")
-        exec(compile(result.stdout, "<modulecmd apptainer>", "exec"), {"os": os})
-        executable = shutil.which("apptainer")
     if executable is None:
         raise RuntimeError("Install Apptainer or load the apptainer/1.3.5 environment module")
     return executable
@@ -72,5 +52,12 @@ def container_command(runtime, arguments):
 
 
 def run_in_container(runtime, arguments):
+    python = os.environ.get({'training': 'OURO_TRAIN_PYTHON', 'vllm': 'OURO_VLLM_PYTHON'}[runtime])
+    if python:
+        env = dict(os.environ, OURO_RUNTIME=runtime, TORCH_ALLOW_TF32_CUBLAS_OVERRIDE='0',
+                   NVIDIA_TF32_OVERRIDE='0')
+        command = [python, str(CODE_ROOT / 'scripts/experiment.py'), *arguments]
+        subprocess.run(command, env=env, cwd=REPO_ROOT, check=True)
+        return
     command, env = container_command(runtime, arguments)
     subprocess.run(command, env=env, cwd=REPO_ROOT, check=True)

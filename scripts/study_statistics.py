@@ -15,7 +15,7 @@ def score_100(cell):
 
 def method_name(config):
     if config['method'] == 'projected':
-        return {'joint_greedy': 'joint', 'joint_local': 'local'}.get(config.get('basis_strategy'), 'projected')
+        return {'joint_greedy': 'joint', 'joint_local': 'local', 'joint_svd': 'cdjsp-svd'}.get(config.get('basis_strategy'), 'projected')
     return 'mixed' if config['method'] == 'joint' else config['method']
 
 

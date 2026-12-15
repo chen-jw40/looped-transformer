@@ -15,6 +15,7 @@ from ouro_pipeline.modeling import load_ouro, load_tokenizer, set_loop_count
 from ouro_pipeline.projected_full import HistoricalFullWeightProjection, iter_full_linears
 from ouro_pipeline.subspace import ACTIVATION_SAMPLING_PROTOCOL, BasisStore, FullDepthActivationCollector
 from ouro_pipeline.adaptive_subspace import AdaptiveBasisStore, SELECTORS
+from ouro_pipeline.random_subspace import RandomBasisStore
 from ouro_pipeline.gpm import GPMActivationCollector, GPMBasisStore, GPMGradientProjection
 from ouro_pipeline.nscl import NSCLBasisStore, NSCLUpdateProjection
 from scripts.parameters import training_config
@@ -72,13 +73,17 @@ def run(args):
     gpm = args.method == 'gpm'
     nscl = args.method == 'nscl'
     projected = args.method in {'projected', 'gpm', 'nscl'}
-    adaptive = projected and args.basis_strategy in SELECTORS
+    overlap = projected and args.basis_strategy == 'joint_overlap'
+    random_protection = projected and args.basis_strategy == 'random_orthogonal'
+    adaptive = projected and (args.basis_strategy in SELECTORS or overlap or random_protection)
     torch.set_float32_matmul_precision('highest')
     torch.backends.cuda.matmul.allow_tf32 = False
     osft = args.method == 'osft'
     olora = args.method == 'olora'
     lora = args.method == 'lora'
-    adapters = olora or lora
+    gorp = args.method == 'gorp'
+    ella = args.method == 'ella'
+    adapters = olora or lora or gorp or ella
     ewc = args.method == 'ewc'
     if args.output_dir.resolve().is_relative_to(Path('result').resolve()):
         raise ValueError('New training experiments must write to runs/, not result/')
@@ -114,7 +119,14 @@ def run(args):
             ewc_controller.load(args.output_dir / 'ewc' / f'{completed:02d}_after_{args.tasks[completed - 1]}.pt')
     if adapters:
         from ouro_pipeline.olora import ContinualOLoRA
-        if lora:
+        if gorp:
+            from ouro_pipeline.gorp import ContinualGORP
+            olora_controller = ContinualGORP(model, args.lora_rank, args.lora_alpha, args.lora_dropout,
+                args.gorp_rank, args.gorp_projection_gap, args.gorp_scale, args.gorp_energy_threshold)
+        elif ella:
+            from ouro_pipeline.ella import ContinualELLA
+            olora_controller = ContinualELLA(model, args.lora_rank, args.lora_alpha, args.lora_dropout, args.ella_lambda)
+        elif lora:
             from ouro_pipeline.lora import ContinualLoRA
             olora_controller = ContinualLoRA(model, args.lora_rank, args.lora_alpha, args.lora_dropout)
         else:
@@ -133,14 +145,14 @@ def run(args):
                 weights_only=True,
             )
             olora_controller.load_adapter_state(state)
-    bases = AdaptiveBasisStore(
+    bases = RandomBasisStore(args.history_rank, args.basis_svd_method, args.seed) if random_protection else AdaptiveBasisStore(
         args.history_rank,
-        args.basis_strategy,
+        'joint_greedy' if overlap else args.basis_strategy,
         args.basis_svd_method,
     ) if adaptive else NSCLBasisStore(args.nscl_alpha, args.nscl_protection_rank) if nscl else GPMBasisStore(args.gpm_energy_threshold, getattr(args, 'gpm_max_rank', None)) if gpm else BasisStore() if projected else None
     summary = {
         'config': training_config(args),
-        'method': 'multi-task diagonal empirical EWC' if ewc else 'Sequential LoRA with one fixed-rank q/v adapter' if lora else 'O-LoRA with incremental frozen adapters and input-A overlap regularization' if olora else 'OSFT with task-stage weight-SVD budgets' if osft else 'Adam-NSCL: pooled historical covariance and projected Adam updates' if nscl else 'GPM: pooled all-depth append-only activation SVD and pre-AdamW gradient projection' if gpm else f'full fine-tuning with {args.basis_strategy} historical protection' if adaptive else 'full fine-tuning with final-depth activation projection' if projected and args.basis_depth_mode == 'last' else 'full fine-tuning with all-depth activation projection' if projected and args.basis_depth_mode == 'all' else 'full fine-tuning with task-depth activation projection' if projected else 'unconstrained full fine-tuning',
+        'method': 'GORP released LLaMA variant: q/v adapters and gate low-rank Adam with historical first-moment projection' if gorp else 'ELLA: fresh q/v adapters with cumulative-update Hadamard alignment penalty' if ella else 'multi-task diagonal empirical EWC' if ewc else 'Sequential LoRA with one fixed-rank q/v adapter' if lora else 'O-LoRA with incremental frozen adapters and input-A overlap regularization' if olora else 'OSFT with task-stage weight-SVD budgets' if osft else 'Adam-NSCL: pooled historical covariance and projected Adam updates' if nscl else 'GPM: pooled all-depth append-only activation SVD and pre-AdamW gradient projection' if gpm else f'full fine-tuning with {args.basis_strategy} historical protection' if adaptive else 'full fine-tuning with final-depth activation projection' if projected and args.basis_depth_mode == 'last' else 'full fine-tuning with all-depth activation projection' if projected and args.basis_depth_mode == 'all' else 'full fine-tuning with task-depth activation projection' if projected else 'unconstrained full fine-tuning',
         'projection_scope': args.projection_scope if projected else None,
         'precision': 'FP32 parameters and Adam states; FP64 historical covariance; BF16 autocast; gradient checkpointing' if nscl else 'FP32 parameters and AdamW states; BF16 autocast; gradient checkpointing',
         'float32_matmul_precision': torch.get_float32_matmul_precision(),
@@ -155,6 +167,27 @@ def run(args):
     if lora:
         from ouro_pipeline.lora import PAPER_URL, REFERENCE_URL
         summary['lora_protocol'] = dict(paper=PAPER_URL, reference_code=REFERENCE_URL, variant='one fixed-rank q/v adapter shared across tasks and loops', rank=args.lora_rank, alpha=args.lora_alpha, dropout=args.lora_dropout, target_modules=['q_proj', 'v_proj'], reinitialize_between_tasks=False, historical_adapters=False, regularization=False, replay=False, optimizer_reset_per_task=True, checkpoint_format='dense export plus unmerged adapter state')
+    if gorp:
+        from ouro_pipeline.gorp import PAPER_URL, REFERENCE_URL, REFERENCE_COMMIT
+        summary['gorp_protocol'] = dict(paper=PAPER_URL, reference_code=REFERENCE_URL, reference_commit=REFERENCE_COMMIT,
+            variant='released LLaMA q/v adapters plus trainable mlp.gate_proj; shared physical weights across loops',
+            adapter_rank=args.lora_rank, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            low_rank_optimizer_rank=args.gorp_rank, projection_gap=args.gorp_projection_gap, scale=args.gorp_scale,
+            history='final biased Adam first moments; released strict first-task cumulative energy count',
+            energy=args.gorp_energy_threshold, gradient_projection='before Adam moments in low-rank coordinates',
+            history_projector='factored S(S^T G), algebraically equivalent to the released dense S S^T projector',
+            optimizer_reset_per_task=True, epsilon=1e-6, decay='released post-update decoupled decay',
+            adaptation='Ouro CL15 fixed lr1e-5 for both parameter groups instead of the original two learning rates; fixed2epochs and existing complete test protocol',
+            numerical_guard='zero-energy moments preserve the prior space; CUDA SVD driver gesvd', replay=False)
+    if ella:
+        from ouro_pipeline.ella import PAPER_URL, PROJECT_URL
+        summary['ella_protocol'] = dict(paper=PAPER_URL, project=PROJECT_URL, implementation='paper equations3–5; no usable official code link on the author project page at implementation time',
+            adapter_rank=args.lora_rank, alpha=args.lora_alpha, dropout=args.lora_dropout,
+            coefficient=args.ella_lambda, coefficient_source='published LLaMA Order4 lambda; transferred without test-set tuning',
+            objective='answer-token CE + lambda * sum ||scaled(B A) Hadamard W_past||_F^2',
+            history='one dense aggregate of all previous scaled q/v updates per physical module',
+            new_adapter_each_task=True, history_merged_into_base=True, replay=False, optimizer_reset_per_task=True,
+            adaptation='Ouro K4 and fixed CL15 lr1e-5,2epochs,all55,650 training examples; differs from original models/training budget')
     if ewc:
         from ouro_pipeline.ewc import PAPER_URL, REFERENCE_URL, REFERENCE_COMMIT
         summary['ewc_protocol'] = {'paper': PAPER_URL, 'reference_code': REFERENCE_URL, 'reference_commit': REFERENCE_COMMIT, 'variant': 'multi-task diagonal empirical Fisher; all historical task anchors', 'objective': 'CE + lambda/2 * sum_k sum_i F_ki * (theta_i - theta_ki)^2', 'lambda': args.ewc_lambda, 'fisher_samples_per_task': args.ewc_fisher_samples, 'fisher': 'mean of per-example squared gradients of mean answer-token CE', 'fisher_split': 'train', 'fisher_timing': 'after best eval-CE weights restored' if args.early_stopping else 'after final fixed-epoch weights', 'fisher_dropout': 'disabled; activation checkpointing enabled', 'regularization_storage': 'sum Fisher and Fisher-weighted historical center; parameter-independent constant omitted', 'reference_difference': 'TRACE updates Fisher during training and uses latest anchor; this uses post-task Fisher and all task anchors', 'optimizer_reset_per_task': True, 'replay': False, 'shared_across_loops': True, 'validation_metric': 'answer-token CE only, without regularization', 'adaptation': 'Ouro K=4/TRACE and existing project training protocol; not the original paper benchmark', 'environment': {'torch': torch.__version__, 'cuda': torch.version.cuda, 'gpu': torch.cuda.get_device_name()}}
@@ -179,7 +212,14 @@ def run(args):
         ).append({'resumed_at': datetime.now(timezone.utc).isoformat(), 'checkpoint': model_path, 'completed_tasks': completed, 'restart_task': args.tasks[completed], 'summary_backup': str(backup), 'mode': 'optimizer boundary; restore model/AdamW/RNG/sampler/projection' if (args.output_dir / 'recovery' / f'{args.tasks[completed]}.pt').exists() else 'task boundary; interrupted task restarted with a fresh AdamW', 'rng': 'saved RNG at optimizer boundary when available; otherwise original seed and per-task DataLoader generator'})
         if projected and completed:
             basis_path = args.output_dir / 'bases' / f'{completed:02d}_after_{args.tasks[completed - 1]}.pt'
-            bases = NSCLBasisStore.load(basis_path) if nscl else GPMBasisStore.load(basis_path) if gpm else AdaptiveBasisStore.load(basis_path) if adaptive else BasisStore.load(basis_path)
+            bases = NSCLBasisStore.load(basis_path) if nscl else GPMBasisStore.load(basis_path) if gpm else RandomBasisStore.load(basis_path) if random_protection else AdaptiveBasisStore.load(basis_path) if adaptive else BasisStore.load(basis_path)
+            if args.basis_strategy in SELECTORS and (bases.selector != args.basis_strategy
+                    or bases.history_rank != args.history_rank or bases.svd_method != args.basis_svd_method):
+                raise ValueError('Restored adaptive history differs from the training configuration')
+            if random_protection and (bases.seed != args.seed or bases.history_rank != args.history_rank
+                                      or bases.svd_method != args.basis_svd_method
+                                      or {h['task_count'] for h in bases.history.values()} != {completed}):
+                raise ValueError('Restored random protection differs from the frozen configuration/stage')
             if nscl and (bases.alpha != args.nscl_alpha or bases.protection_rank != args.nscl_protection_rank or bases.task_count != completed):
                 raise ValueError('Restored NSCL history differs from the frozen configuration')
         print(
@@ -192,6 +232,32 @@ def run(args):
             summary['projection_protocol'] = {'basis_depth_mode': args.basis_depth_mode, 'basis_strategy': args.basis_strategy, 'basis_axes': ['physical_linear_module'], 'history_axes': ['physical_linear_module', 'loop_depth'], 'history_update': 'task-equal trace-normalized second moments; truncated spectral merge; reselect directions', 'history_rank_per_depth': args.history_rank, 'basis_max_rank_per_module': args.basis_max_rank, 'svd_method': args.basis_svd_method, 'depth_weights': 'uniform over collected depths', 'stat_vectors_per_module_per_depth': args.stat_vectors_per_layer, 'constraint': 'W Q = W_task_entry Q; Q fixed during each task', 'scope': args.projection_scope}
             if args.basis_strategy in {'joint_greedy', 'joint_local'}:
                 summary['projection_protocol'].update(selection_gain_scope='source_depth_only' if args.basis_strategy == 'joint_local' else 'all_depths', candidate_orthogonalization='global across all depths')
+            elif args.basis_strategy == 'joint_svd':
+                summary['projection_protocol'].update(selection='exact cross-depth factor SVD',
+                    history_svd_method=args.basis_svd_method, joint_solver='FP64 factor Gram eigh, FP32 reduced QR')
+            if random_protection:
+                summary['projection_protocol'].update(
+                    selection='isotropic Gaussian QR in the full module input space',
+                    rank_rule='exact rank of shadow Joint greedy selection on this run history; same configured rank cap',
+                    randomness='private CPU generator; SHA256(experiment seed, completed stage, physical module)',
+                    redraw='after each completed task; frozen during the next task',
+                    history_role='same Joint statistics and shadow selection for rank matching/diagnostics only',
+                    first_task='unconstrained; no historical basis',
+                    allocation_reference='same-run shadow Joint, not another run checkpoint',
+                    ablation='replace protection directions only; same post-AdamW weight constraint')
+            if overlap:
+                summary['projection_protocol'].update(
+                    selection='task-entry bounded coordinate swaps from Joint; frozen during each task',
+                    selection_objective='mean tr(C_new[a] R C_old[b] R), R=I-QQ^T',
+                    overlap_pair_mode=args.overlap_pair_mode,
+                    overlap_coverage_floor=args.overlap_coverage_floor,
+                    overlap_swap_fraction=args.overlap_swap_fraction,
+                    floor_scope='each historical depth relative to its Joint reference coverage',
+                    current_statistics='64 by default: current-task train samples BEFORE its training; exact sampled covariance in historical candidate span',
+                    historical_statistics='unchanged task-equal H-rank per-depth Joint history; current task merged only AFTER training',
+                    head_policy='unchanged Joint; overlap selection only on recurrent decoder linears',
+                    extra_backward_passes=0, first_task='unconstrained; no historical memory',
+                    limitation='frozen-input overlap proxy, not signed gradient interference or end-to-end retention')
         if gpm:
             from ouro_pipeline.gpm import PAPER_URL, REFERENCE_URL, REFERENCE_COMMIT
             summary['projection_protocol'] = dict(method='GPM', paper=PAPER_URL, reference_code=REFERENCE_URL, reference_commit=REFERENCE_COMMIT, basis_axes=['physical_linear_module'], activation_pool='raw concatenation across all loop depths', history_update='append residual singular directions; no spectral reselection', energy_threshold=args.gpm_energy_threshold, fixed_rank_cap=getattr(args, 'gpm_max_rank', None), svd='exact', first_task_rule='released code: count cumulative singular energy strictly below threshold', later_task_rule='append until old coverage plus residual singular energy reaches threshold', gradient_projection='before AdamW', post_optimizer_weight_projection=False, heads='final-exit input only; decoder physical linears pool all repeated calls', optimizer_adaptation='AdamW matches Ouro CL15; original released GPM uses SGD', scope=args.projection_scope, non_linear_parameters='existing Ouro trainability unchanged')
@@ -204,7 +270,7 @@ def run(args):
         summary['projection_coverage'] = {'trainable_parameters': sum((parameter.numel() for parameter in model.parameters() if parameter.requires_grad)), 'projectable_parameters': sum((parameter.numel() for parameter in model.parameters() if id(parameter) in projectable)), 'unprojected_parameter_names': [name for (name, parameter) in model.named_parameters() if parameter.requires_grad and id(parameter) not in projectable]}
     curves = {}
     write_summary(summary, args.output_dir)
-    if resuming and completed and (args.method in {'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora'}):
+    if resuming and completed and (overlap or args.method in {'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora', 'gorp', 'ella'}):
         from ouro_pipeline.recovery import restore_task_boundary
         restore_task_boundary(args, f'{completed:02d}_after_{args.tasks[completed - 1]}')
     try:
@@ -217,17 +283,46 @@ def run(args):
             summary['current_training_stage'] = {'stage': stage, 'task': task, 'status': 'running'}
             write_summary(summary, args.output_dir)
             route_depth = args.route_depths[stage - 1] if projected and args.basis_depth_mode == 'task' else None
+            if projected and args.basis_depth_mode == 'first':
+                route_depth = 0
             if projected and args.basis_depth_mode == 'last':
                 route_depth = args.loops - 1
             source_depths = (list(range(args.loops)) if route_depth is None else [route_depth]) if projected else []
             set_loop_count(model, args.loops)
             if adapters:
                 olora_controller.begin_task(stage)
+            records = read_split(args.data_root, task, 'train')
+            active_bases = bases.bases if adaptive else None
+            entry_report = None
+            if overlap and stage > 1:
+                from ouro_pipeline.overlap_subspace import load_selection, save_selection, select_store
+                selection_path = args.output_dir / 'recovery' / f'{task}.overlap.pt'
+                if selection_path.exists():
+                    active_bases, entry_report = load_selection(selection_path, training_config(args), task, stage, bases)
+                else:
+                    selection_started = time.perf_counter()
+                    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                        torch.manual_seed(args.seed + stage)
+                        current_activations, current_samples = collect_history(model, tokenizer, records, args, task, None)
+                        active_bases, selection_reports = select_store(
+                            bases, current_activations, device=next(model.parameters()).device,
+                            pair_mode=args.overlap_pair_mode, coverage_floor=args.overlap_coverage_floor,
+                            swap_fraction=args.overlap_swap_fraction)
+                        del current_activations
+                    entry_report = dict(task=task, stage=stage, split='train', timing='before current-task training',
+                                        samples=current_samples, source_seed=args.seed,
+                                        selection_seconds=time.perf_counter() - selection_started,
+                                        modules=selection_reports)
+                    save_selection(selection_path, dict(format_version='overlap_entry_v1', config=training_config(args),
+                                                        task=task, stage=stage, bases=active_bases, report=entry_report))
+                diagnostics_path = args.output_dir / 'selection' / f'{stage:02d}_before_{task}.json'
+                diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
+                diagnostics_path.write_text(json.dumps(entry_report, ensure_ascii=False, indent=2) + '\n')
             controller = HistoricalFullWeightProjection(
                 model,
                 {} if adaptive else bases.bases,
                 scope=args.projection_scope,
-                joint_bases=bases.bases if adaptive else None,
+                joint_bases=active_bases,
             ) if projected and (not (gpm or nscl)) else None
             if osft:
                 controller = StageOSFT(model, stage, len(args.tasks), args.osft_tolerance)
@@ -242,9 +337,10 @@ def run(args):
                 )
                 if stage > 1 and (not bases.bases):
                     raise RuntimeError(f'{task}: no historical NSCL subspaces were loaded')
+            if gorp:
+                controller = olora_controller
             if projected and (not (gpm or nscl)) and (stage > 1) and (not controller.constraints):
                 raise RuntimeError(f'{task}: no historical full-weight constraints were built')
-            records = read_split(args.data_root, task, 'train')
             try:
                 report = train_task(
                     model,
@@ -257,12 +353,14 @@ def run(args):
                     update_projection=controller,
                     autocast_dtype=torch.bfloat16,
                     optimizer_step_offset=sum((item['optimizer_steps'] for item in summary['training'])),
-                    regularizer=ewc_controller if ewc else olora_controller if olora else None,
+                    regularizer=ewc_controller if ewc else olora_controller if (olora or ella) else None,
                 )
             finally:
                 if controller is not None and hasattr(controller, 'close'):
                     controller.close()
             report.update({'stage': stage, 'loop_depth': args.loops, 'basis_source_depth': route_depth})
+            if entry_report is not None:
+                report['overlap_selection'] = entry_report
             if projected:
                 report['basis_source_depths'] = source_depths
             if controller is not None:
@@ -271,8 +369,10 @@ def run(args):
                     controller.materialize()
                 del controller
             if adapters:
-                report['lora_diagnostics' if lora else 'olora_diagnostics'] = olora_controller.diagnostics()
+                report['gorp_diagnostics' if gorp else 'ella_diagnostics' if ella else 'lora_diagnostics' if lora else 'olora_diagnostics'] = olora_controller.diagnostics()
                 olora_controller.consolidate()
+                if gorp:
+                    report['gorp_history_after_task'] = olora_controller.diagnostics()
             if ewc:
                 report['ewc_fisher'] = ewc_controller.collect(tokenizer, records, args, task, autocast_dtype=torch.bfloat16)
             if osft or adapters or ewc or nscl:
@@ -352,7 +452,7 @@ def run(args):
             stage_report['evaluation'] = 'pending'
             summary['stages'].append(stage_report)
             summary['current_training_stage']['status'] = 'complete'
-            if args.method in {'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora'}:
+            if overlap or args.method in {'gpm', 'nscl', 'osft', 'olora', 'ewc', 'lora', 'gorp', 'ella'}:
                 from ouro_pipeline.recovery import save_task_boundary
                 save_task_boundary(args, checkpoint)
             write_summary(summary, args.output_dir)
